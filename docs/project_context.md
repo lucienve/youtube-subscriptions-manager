@@ -102,9 +102,15 @@ bucketing, and allows the user to process them into playlists.
   on early exit or mid-loop errors, and normalizes/validates `videoId` to avoid
   calling the YouTube API or logging blank entries to `History`.
 - **Local Development & CI/CD:** Project is managed locally using clasp,
-  enforcing ESLint and Jest for testing pure functions. CI is configured on
-  Node 24 LTS with serialized `clasp push` runs via GitHub Actions concurrency
-  groups.
+  enforcing ESLint (including inline `<script>` blocks in root `*.html` dialogs
+  via `eslint-plugin-html` with `sourceType: "script"`) and Jest for testing
+  pure functions. `.claspignore` uses an explicit allowlist (`**/**` followed by
+  explicit `!` entries for `appsscript.json`, `.js`, and `.html` source files,
+  with no `#` comments); newly added Apps Script files must be added to
+  `.claspignore` so `clasp push` includes them. CI is configured on Node 24 LTS
+  with explicit least-privilege `permissions: { contents: read }` in both
+  `.github/workflows/deploy.yml` and `.github/workflows/lint.yml`, and
+  serialized `clasp push` runs via GitHub Actions concurrency groups.
 - **Deduplication Dialog & Safeguards:** Uses `HtmlService`
   (`Dialog_Deduplicate.html`) strictly scoped to playlists configured in the
   `Settings` sheet. Scans use a partial-response `fields` mask

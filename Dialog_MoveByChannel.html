@@ -559,7 +559,7 @@
           }
         }
 
-        let msg = '';
+        let msg;
         if (isTrash) {
           msg = 'Selected ' + selectedVideos + ' matching video(s) for removal. ';
           if (selectedVideos > batchCap) {
@@ -604,7 +604,7 @@
         const videosToMove = Math.min(selectedVideos, batchCap);
         const quotaCost = videosToMove * costPerVideo;
 
-        let confirmMsg = '';
+        let confirmMsg;
         if (isTrash) {
           confirmMsg = 'Confirm Move to Trash:\n\n' +
             '• Source: ' + sourceTitle + '\n' +

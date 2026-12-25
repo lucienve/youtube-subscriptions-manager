@@ -1,5 +1,6 @@
 const pluginGoogleappsscript = require("eslint-plugin-googleappsscript");
 const js = require("@eslint/js");
+const html = require("eslint-plugin-html");
 
 module.exports = [
   js.configs.recommended,
@@ -80,6 +81,39 @@ module.exports = [
         jest: "readonly",
         global: "readonly",
         console: "readonly"
+      }
+    },
+    rules: {
+      "no-var": "error",
+      "prefer-const": "error",
+      "no-unused-vars": [
+        "error",
+        {
+          "vars": "local",
+          "args": "after-used",
+          "argsIgnorePattern": "^_"
+        }
+      ],
+      "no-undef": "error"
+    }
+  },
+  {
+    files: ["*.html"],
+    plugins: {
+      html
+    },
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: "script",
+      globals: {
+        document: "readonly",
+        window: "readonly",
+        confirm: "readonly",
+        alert: "readonly",
+        console: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        google: "readonly"
       }
     },
     rules: {
