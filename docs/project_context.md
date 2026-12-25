@@ -115,6 +115,15 @@ bucketing, and allows the user to process them into playlists.
   `DEDUPLICATE_MAX_EXECUTION_MS` (4.5-minute cutoff), reports removed and
   remaining counts on partial stops, and resets status text color via a
   centralized status helper on retry.
+- **Prediction Model Hardening:** `Workflow_Predict.js` deduplicates Unicode
+  tokens (`NFC` + `\p{L}\p{N}\p{M}`), requires minimum channel-level keyword
+  support (`PREDICT_MIN_KEYWORD_SUPPORT = 2`) with Bayesian smoothing
+  (`+1` pseudo-count), replaces the fixed `0.8` score cutoff with
+  weight-independent share (`> 0.5`) and margin (`>= 0.1`) checks, buckets
+  durations into `short` (`<= 3m`), `medium` (`> 3m` to `10m`), and `long`
+  (`> 10m`) while returning `null` for unknown/invalid values and decoding
+  legacy Sheets `Date`-coerced strings, and parses `Settings` weights strictly
+  as finite non-negative numbers.
 - **Subscription Guardrail Pre-check:** Evaluated immediately after fetching
   the subscription list. `getAllSubscriptions` returns `null` on pagination
   failure to avoid proceeding with partial lists or corrupting baseline counts.

@@ -142,17 +142,18 @@ sorting behavior:
     e.g. "Podcast", "Tutorial", "Review") to easily override the channel's
     general default playlist.
 * **Weight: Duration (Default: `0.5`)**:
-  * **What it means**: The tendency of videos of a certain length (short `< 1m`,
-    medium `1m - 5m`, long `> 5m`) to go to a specific playlist. For example,
-    sorting short videos to "Shorts" and long videos to "Read Later".
+  * **What it means**: The tendency of videos of a certain length (short
+    `<= 3m`, medium `> 3m - 10m`, long `> 10m`) to go to a specific playlist.
+    For example, sorting short videos to "Shorts" and long videos to "Read
+    Later".
   * **When to increase**: If you want video length to be a strong factor in
     sorting.
 
 #### Adjusting Scenarios:
 * **"Keyword matches aren't overriding the channel default"**: Keep
   `Weight: Keyword` higher than `Weight: Channel` (e.g. Keyword: `2.0`,
-  Channel: `1.5`). This allows a single strong keyword match to outscore the
-  channel default.
+  Channel: `1.5`). This allows a recurring keyword match to outscore the channel
+  default.
 * **"Sort strictly by channel"**: Set `Weight: Channel` high (e.g. `5.0`) and
   set others to `0`. This forces the tool to only sort based on the channel's
   dominant playlist in history.
