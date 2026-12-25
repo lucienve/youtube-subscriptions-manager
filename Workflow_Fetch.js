@@ -1,13 +1,289 @@
-// Version: 1.4
+// Version: 1.5
 // Purpose: Main logic for fetching videos via RSS, getting details via API, and running predictions.
+
+const RSS_BATCH_SIZE = 20;
+const RSS_RETRY_BACKOFF_MS = [500, 1500];
+const RSS_LOOKBACK_MS = 60 * 60 * 1000;
+const HISTORY_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+/**
+ * Determines whether an HTTP status code from an RSS feed fetch is retryable.
+ *
+ * @param {number} statusCode - HTTP response status code.
+ * @return {boolean} True for transient 404, 429, or 5xx responses.
+ */
+function isRetryableRssStatus(statusCode) {
+  return typeof statusCode === 'number' &&
+    (statusCode === 404 || statusCode === 429 || statusCode >= 500);
+}
+
+/**
+ * Fetches a batch of YouTube RSS feeds with targeted retries and backoff.
+ * Only failed URLs are retried. Stops retrying immediately if any failed
+ * response in the current attempt has a non-retryable status code.
+ *
+ * @param {Array<string>} batch - Channel IDs to fetch.
+ * @return {{responses: Array<HTTPResponse>, failures: Array<{channelId: string, statusCode: number}>}}
+ *   Merged response list aligned with `batch` and unresolved failures.
+ */
+function fetchRssBatchWithRetries(batch) {
+  const requests = batch.map(id => ({
+    url: `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(id)}`,
+    muteHttpExceptions: true
+  }));
+
+  const responses = UrlFetchApp.fetchAll(requests);
+  let failedIndices = [];
+  for (let j = 0; j < responses.length; j++) {
+    if (responses[j].getResponseCode() !== 200) {
+      failedIndices.push(j);
+    }
+  }
+
+  for (let attempt = 0; attempt < RSS_RETRY_BACKOFF_MS.length && failedIndices.length > 0; attempt++) {
+    const hasNonRetryable = failedIndices.some(
+      idx => !isRetryableRssStatus(responses[idx].getResponseCode())
+    );
+    if (hasNonRetryable) {
+      break;
+    }
+
+    Utilities.sleep(RSS_RETRY_BACKOFF_MS[attempt]);
+
+    const retryRequests = failedIndices.map(idx => ({
+      url: `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(batch[idx])}`,
+      muteHttpExceptions: true
+    }));
+    const retryResponses = UrlFetchApp.fetchAll(retryRequests);
+
+    const nextFailedIndices = [];
+    for (let k = 0; k < failedIndices.length; k++) {
+      const originalIndex = failedIndices[k];
+      responses[originalIndex] = retryResponses[k];
+      if (retryResponses[k].getResponseCode() !== 200) {
+        nextFailedIndices.push(originalIndex);
+      }
+    }
+    failedIndices = nextFailedIndices;
+  }
+
+  const failures = failedIndices.map(idx => ({
+    channelId: batch[idx],
+    statusCode: responses[idx].getResponseCode()
+  }));
+
+  return { responses, failures };
+}
+
+/**
+ * Computes the UTC offset in milliseconds for an instant in a target timezone.
+ *
+ * @param {Date} date - Instant to evaluate.
+ * @param {string} timeZone - IANA timezone identifier.
+ * @return {number} Offset in milliseconds (local wall time minus UTC).
+ */
+function getTimeZoneOffsetMs(date, timeZone) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = formatter.formatToParts(date);
+  const map = {};
+  for (let i = 0; i < parts.length; i++) {
+    map[parts[i].type] = parts[i].value;
+  }
+  const hour = parseInt(map.hour, 10) % 24;
+  const asUtcMs = Date.UTC(
+    parseInt(map.year, 10),
+    parseInt(map.month, 10) - 1,
+    parseInt(map.day, 10),
+    hour,
+    parseInt(map.minute, 10),
+    parseInt(map.second, 10)
+  );
+  const truncatedDateMs = Math.floor(date.getTime() / 1000) * 1000;
+  return asUtcMs - truncatedDateMs;
+}
+
+/**
+ * Converts wall-clock date/time components in a given timezone to a UTC Date.
+ * Uses a two-pass offset lookup to converge accurately across DST boundaries.
+ *
+ * @param {number} year - Four-digit year.
+ * @param {number} month - Month (1-12).
+ * @param {number} day - Day of month (1-31).
+ * @param {number} hour - Hour (0-23).
+ * @param {number} minute - Minute (0-59).
+ * @param {number} second - Second (0-59).
+ * @param {number} millisecond - Millisecond (0-999).
+ * @param {string} timeZone - IANA timezone identifier.
+ * @return {Date} Corresponding UTC Date instance.
+ */
+function zonedDateTimeToUtc(year, month, day, hour, minute, second, millisecond, timeZone) {
+  const utcGuessMs = Date.UTC(year, month - 1, day, hour, minute, second, millisecond);
+  const offset1 = getTimeZoneOffsetMs(new Date(utcGuessMs), timeZone);
+  const candidate1Ms = utcGuessMs - offset1;
+  const offset2 = getTimeZoneOffsetMs(new Date(candidate1Ms), timeZone);
+  return new Date(offset2 === offset1 ? candidate1Ms : utcGuessMs - offset2);
+}
+
+/**
+ * Validates that year/month/day form a real Gregorian calendar date without rollover.
+ *
+ * @param {number} year - Four-digit year.
+ * @param {number} month - Month (1-12).
+ * @param {number} day - Day of month (1-31).
+ * @return {boolean} True when the date is valid.
+ */
+function isValidCalendarDate(year, month, day) {
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  return (
+    calendarCheck.getUTCFullYear() === year &&
+    calendarCheck.getUTCMonth() === month - 1 &&
+    calendarCheck.getUTCDate() === day
+  );
+}
+
+/**
+ * Parses a 'Last Run Time' value (or History timestamp) into a Date.
+ * Naive ISO strings without an offset are interpreted in the provided
+ * spreadsheet timezone. Rejects invalid dates and non-date primitives.
+ *
+ * @param {Date|string} lastRunVal - Raw cell value from Sheets.
+ * @param {string} [timeZone] - IANA timezone identifier for naive strings.
+ * @return {Date|null} Parsed Date instance, or null if invalid.
+ */
+function parseLastRunTime(lastRunVal, timeZone) {
+  if (lastRunVal instanceof Date) {
+    return isNaN(lastRunVal.getTime()) ? null : lastRunVal;
+  }
+  if (typeof lastRunVal !== 'string') {
+    return null;
+  }
+  const raw = lastRunVal.trim();
+  if (!raw) {
+    return null;
+  }
+
+  const naiveMatch = raw.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/
+  );
+  if (naiveMatch) {
+    const year = parseInt(naiveMatch[1], 10);
+    const month = parseInt(naiveMatch[2], 10);
+    const day = parseInt(naiveMatch[3], 10);
+    const hour = naiveMatch[4] ? parseInt(naiveMatch[4], 10) : 0;
+    const minute = naiveMatch[5] ? parseInt(naiveMatch[5], 10) : 0;
+    const second = naiveMatch[6] ? parseInt(naiveMatch[6], 10) : 0;
+    const millisecond = naiveMatch[7] ? parseInt(naiveMatch[7].padEnd(3, '0'), 10) : 0;
+
+    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
+
+    if (typeof timeZone === 'string' && timeZone.trim()) {
+      try {
+        return zonedDateTimeToUtc(
+          year, month, day, hour, minute, second, millisecond, timeZone.trim()
+        );
+      } catch {
+        return new Date(year, month - 1, day, hour, minute, second, millisecond);
+      }
+    }
+    return new Date(year, month - 1, day, hour, minute, second, millisecond);
+  }
+
+  const offsetMatch = raw.match(
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})$/i
+  );
+  if (offsetMatch) {
+    const year = parseInt(offsetMatch[1], 10);
+    const month = parseInt(offsetMatch[2], 10);
+    const day = parseInt(offsetMatch[3], 10);
+    const hour = parseInt(offsetMatch[4], 10);
+    const minute = parseInt(offsetMatch[5], 10);
+    const second = offsetMatch[6] ? parseInt(offsetMatch[6], 10) : 0;
+    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
+  }
+
+  const parsed = new Date(raw);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Normalizes a History sheet text cell for deduplication matching by stripping
+ * formula-injection leading quotes and trimming whitespace.
+ *
+ * @param {any} value - Raw cell value.
+ * @return {string} Normalized string.
+ */
+function normalizeHistoryField(value) {
+  return String(value ?? '').replace(/^'(?=[\s\u200B\uFEFF\xA0]*[=+\-@])/, '').trim();
+}
+
+/**
+ * Builds a collision-free lookup key from channel name and video title.
+ *
+ * @param {any} channel - Channel name.
+ * @param {any} title - Video title.
+ * @return {string} Serialized composite key.
+ */
+function makeHistoryKey(channel, title) {
+  return JSON.stringify([normalizeHistoryField(channel), normalizeHistoryField(title)]);
+}
+
+/**
+ * Loads normalized (channel, title) keys for History entries processed at or
+ * after `minTimestampMs`. Returns an empty Set if the History sheet is missing
+ * or contains no data rows.
+ *
+ * @param {Spreadsheet} ss - Active spreadsheet.
+ * @param {number} minTimestampMs - Lower timestamp bound in epoch milliseconds.
+ * @param {string} [timeZone] - Spreadsheet timezone for parsing string dates.
+ * @return {Set<string>} Set of normalized composite keys.
+ */
+function loadRecentHistoryKeys(ss, minTimestampMs, timeZone) {
+  const keys = new Set();
+  const historySheetName = (typeof SHEET_HISTORY !== 'undefined') ? SHEET_HISTORY : 'History';
+  const historySheet = ss.getSheetByName(historySheetName);
+  if (!historySheet) {
+    return keys;
+  }
+
+  const lastRow = historySheet.getLastRow();
+  if (lastRow < 2) {
+    return keys;
+  }
+
+  const rows = historySheet.getRange(2, 1, lastRow - 1, 3).getValues();
+  for (let i = 0; i < rows.length; i++) {
+    const rowDate = parseLastRunTime(rows[i][0], timeZone);
+    if (!rowDate || rowDate.getTime() < minTimestampMs) {
+      continue;
+    }
+    keys.add(makeHistoryKey(rows[i][1], rows[i][2]));
+  }
+  return keys;
+}
 
 /**
  * Main orchestration function.
- * 1. Fetches new video feeds via RSS.
- * 2. Filters for videos newer than the last run.
- * 3. Fetches details (duration) via YouTube API.
- * 4. Predicts destination playlists using the history model.
- * 5. Writes results to the 'Videos' sheet.
+ * 1. Validates config, Last Run Time, and subscription list.
+ * 2. Fetches new video feeds via RSS with retry/backoff and lookback buffer.
+ * 3. Deduplicates against Videos and (lazily) recent History entries.
+ * 4. Fetches details (duration) via YouTube API, stopping on quota errors.
+ * 5. Builds the prediction model on demand and writes results to 'Videos'.
  *
  * No parameters.
  * No return value.
@@ -29,6 +305,7 @@ function checkNewVideos() {
   }
 
   try {
+    const timeZone = ss.getSpreadsheetTimeZone();
     const settingsData = getSettingsData(settingsSheet);
 
     // 1. Refresh Playlist Config
@@ -40,30 +317,29 @@ function checkNewVideos() {
       return;
     }
 
-    // --- BUILD PREDICTION MODEL ---
-    ss.toast('Analyzing history...', 'Step 0/4');
-    const model = buildPredictionModel(ss, settingsData);
-
     // 2. Get Last Run Time
     const lastRunVal = getSettingValue(settingsSheet, 'Last Run Time', settingsData);
+    const isFirstRun = lastRunVal === null || lastRunVal === undefined || String(lastRunVal).trim() === '';
     let lastRunDate;
 
-    if (lastRunVal === null || lastRunVal === undefined || String(lastRunVal).trim() === '') {
+    if (isFirstRun) {
       lastRunDate = new Date();
       lastRunDate.setDate(lastRunDate.getDate() - 7);
       ss.toast('\'Last Run Time\' empty. Defaulting to fetching videos from the last 7 days.', 'First Run');
-    } else if (lastRunVal instanceof Date) {
-      lastRunDate = lastRunVal;
     } else {
-      lastRunDate = new Date(lastRunVal);
-      if (isNaN(lastRunDate.getTime())) {
+      lastRunDate = parseLastRunTime(lastRunVal, timeZone);
+      if (!lastRunDate) {
         SpreadsheetApp.getUi().alert('Invalid date in Settings for \'Last Run Time\'. Please use an ISO format like "YYYY-MM-DDTHH:MM:SS" or leave it blank.');
         return;
       }
     }
 
+    const fetchCutoffDate = isFirstRun
+      ? lastRunDate
+      : new Date(lastRunDate.getTime() - RSS_LOOKBACK_MS);
+
     // 3. Get All Subscriptions
-    ss.toast('Fetching subscription list...', 'Step 1/4');
+    ss.toast('Fetching subscription list...', 'Step 1/5');
     const channels = getAllSubscriptions();
     if (!channels) {
       // Error occurred and was already reported by getAllSubscriptions
@@ -105,37 +381,34 @@ function checkNewVideos() {
     }
 
     // --- RSS SCANNING ---
-    const BATCH_SIZE = 20; 
     const potentialVideos = [];
     const seenScanVideoIds = new Set();
     let newestSeenDate = null;
-    
+
     const ns = XmlService.getNamespace('http://www.w3.org/2005/Atom');
     const ytNs = XmlService.getNamespace('http://www.youtube.com/xml/schemas/2015');
     const mediaNs = XmlService.getNamespace('http://search.yahoo.com/mrss/');
 
-    for (let i = 0; i < channels.length; i += BATCH_SIZE) {
-      const currentEnd = Math.min(i + BATCH_SIZE, channels.length);
-      ss.toast(`Scanning channels ${i + 1} to ${currentEnd}...`, 'Step 2/4: Scanning');
+    for (let i = 0; i < channels.length; i += RSS_BATCH_SIZE) {
+      const currentEnd = Math.min(i + RSS_BATCH_SIZE, channels.length);
+      ss.toast(`Scanning channels ${i + 1} to ${currentEnd}...`, 'Step 2/5: Scanning');
 
-      const batch = channels.slice(i, i + BATCH_SIZE);
-      const requests = batch.map(id => ({
-        url: `https://www.youtube.com/feeds/videos.xml?channel_id=${id}`,
-        muteHttpExceptions: true
-      }));
+      const batch = channels.slice(i, i + RSS_BATCH_SIZE);
 
       try {
-        const responses = UrlFetchApp.fetchAll(requests);
+        const { responses, failures } = fetchRssBatchWithRetries(batch);
+        if (failures.length > 0) {
+          for (let f = 0; f < failures.length; f++) {
+            console.error(
+              `HTTP Error ${failures[f].statusCode} fetching feed for channel ${failures[f].channelId}. Scan aborted.`
+            );
+          }
+          SpreadsheetApp.getUi().alert(formatFetchErrorAlert(failures, timeZone));
+          return;
+        }
+
         for (let j = 0; j < responses.length; j++) {
           const response = responses[j];
-
-          if (response.getResponseCode() !== 200) {
-            const statusCode = response.getResponseCode();
-            const errMsg = `HTTP Error ${statusCode} fetching feed for channel ${batch[j]}. Scan aborted.`;
-            console.error(errMsg);
-            SpreadsheetApp.getUi().alert(formatFetchErrorAlert(statusCode, ss.getSpreadsheetTimeZone()));
-            return;
-          }
 
           try {
             const xml = XmlService.parse(response.getContentText());
@@ -152,7 +425,7 @@ function checkNewVideos() {
                 throw new Error(`Invalid <published> date format for channel ${batch[j]}`);
               }
 
-              if (publishedDate > lastRunDate) {
+              if (publishedDate > fetchCutoffDate) {
                 if (!newestSeenDate || publishedDate > newestSeenDate) {
                   newestSeenDate = publishedDate;
                 }
@@ -190,7 +463,7 @@ function checkNewVideos() {
                     date: publishedDate,
                     thumb: thumbUrl,
                     duration: '',
-                    suggestion: '' // For our AI guess
+                    suggestion: ''
                   });
                 }
               }
@@ -209,15 +482,35 @@ function checkNewVideos() {
         return;
       }
 
-      if (i + BATCH_SIZE < channels.length) {
+      if (i + RSS_BATCH_SIZE < channels.length) {
         Utilities.sleep(1000);
+      }
+    }
+
+    // Lazily deduplicate overlap-window candidates against recent History rows
+    if (!isFirstRun && potentialVideos.some(v => v.date <= lastRunDate)) {
+      const recentHistoryKeys = loadRecentHistoryKeys(
+        ss,
+        fetchCutoffDate.getTime() - HISTORY_CLOCK_SKEW_MS,
+        timeZone
+      );
+      if (recentHistoryKeys.size > 0) {
+        for (let k = potentialVideos.length - 1; k >= 0; k--) {
+          const candidate = potentialVideos[k];
+          if (
+            candidate.date <= lastRunDate &&
+            recentHistoryKeys.has(makeHistoryKey(candidate.channel, candidate.title))
+          ) {
+            potentialVideos.splice(k, 1);
+          }
+        }
       }
     }
 
     if (potentialVideos.length === 0) {
       const settingUpdates = [];
-      if (newestSeenDate) {
-        const formattedNewest = Utilities.formatDate(newestSeenDate, ss.getSpreadsheetTimeZone(), "yyyy-MM-dd'T'HH:mm:ssXXX");
+      if (newestSeenDate && (isFirstRun || newestSeenDate > lastRunDate)) {
+        const formattedNewest = Utilities.formatDate(newestSeenDate, timeZone, "yyyy-MM-dd'T'HH:mm:ssXXX");
         settingUpdates.push(['Last Run Time', formattedNewest]);
       }
       settingUpdates.push(['Last Subscription Count', channels.length]);
@@ -227,11 +520,11 @@ function checkNewVideos() {
     }
 
     // --- FETCH DURATIONS ---
-    ss.toast(`Fetching details...`, 'Step 3/4');
-    
+    ss.toast('Fetching details...', 'Step 3/5');
+
     const videoIds = potentialVideos.map(v => v.id);
     const durationMap = {};
-    
+
     for (let i = 0; i < videoIds.length; i += 50) {
       const idBatch = videoIds.slice(i, i + 50).join(',');
       try {
@@ -245,11 +538,18 @@ function checkNewVideos() {
         }
       } catch (e) {
         console.error('API Error: ' + e.message);
+        if (isQuotaExceededError(e)) {
+          ss.toast('YouTube API quota exceeded while fetching video durations. Remaining durations marked N/A.', 'Quota Exceeded', 5);
+          break;
+        }
         ss.toast('Error fetching video durations. Some details may be missing.', 'API Error', 5);
       }
     }
 
-    // --- APPLY PREDICTIONS ---
+    // --- BUILD PREDICTION MODEL & APPLY PREDICTIONS ---
+    ss.toast('Analyzing history...', 'Step 4/5');
+    const model = buildPredictionModel(ss, settingsData);
+
     potentialVideos.forEach(v => {
       v.duration = durationMap[v.id] || 'N/A';
       const rawSuggestion = predictPlaylist(v, model);
@@ -258,17 +558,17 @@ function checkNewVideos() {
     });
 
     // 4. Sort and Write
-    ss.toast('Sorting and writing...', 'Step 4/4');
+    ss.toast('Sorting and writing...', 'Step 5/5');
     potentialVideos.sort((a, b) => a.date - b.date);
 
     const rows = potentialVideos.map(v => [
       escapeFormula(v.suggestion),
-      v.thumb ? SpreadsheetApp.newCellImage().setSourceUrl(v.thumb).build() : '', 
+      v.thumb ? SpreadsheetApp.newCellImage().setSourceUrl(v.thumb).build() : '',
       escapeFormula(v.duration),
       escapeFormula(v.channel),
       escapeFormula(v.title),
       /^[A-Za-z0-9_-]+$/.test(v.id) ? v.id : escapeFormula(v.id),
-      v.date      
+      v.date
     ]);
 
     const startRow = videoSheet.getLastRow() + 1;
@@ -284,12 +584,12 @@ function checkNewVideos() {
       .setAllowInvalid(false)
       .build();
     videoSheet.getRange(startRow, 1, rows.length, 1).setDataValidation(rule);
-    
+
     // Highlighting Suggestions
     const backgrounds = rows.map(row => {
       const hasSuggestion = (row[0] !== '' && row[0] !== null);
-      return hasSuggestion 
-        ? ['#fff2cc', null, null, null, null, null, null] 
+      return hasSuggestion
+        ? ['#fff2cc', null, null, null, null, null, null]
         : [null, null, null, null, null, null, null];
     });
     targetRange.setBackgrounds(backgrounds);
@@ -297,16 +597,18 @@ function checkNewVideos() {
     videoSheet.setRowHeights(startRow, rows.length, 95);
 
     const latestDateToRecord = newestSeenDate || potentialVideos[potentialVideos.length - 1].date;
-    const formattedDate = Utilities.formatDate(latestDateToRecord, ss.getSpreadsheetTimeZone(), "yyyy-MM-dd'T'HH:mm:ssXXX");
-    setSettingValues(settingsSheet, [
-      ['Last Run Time', formattedDate],
-      ['Last Subscription Count', channels.length]
-    ], settingsData);
-    
+    const settingUpdates = [];
+    if (latestDateToRecord && (isFirstRun || latestDateToRecord > lastRunDate)) {
+      const formattedDate = Utilities.formatDate(latestDateToRecord, timeZone, "yyyy-MM-dd'T'HH:mm:ssXXX");
+      settingUpdates.push(['Last Run Time', formattedDate]);
+    }
+    settingUpdates.push(['Last Subscription Count', channels.length]);
+    setSettingValues(settingsSheet, settingUpdates, settingsData);
+
     ss.toast(`Done! Found ${potentialVideos.length} new videos.`, 'Complete', 5);
 
     // Select cell A2 so you can start typing immediately
-    videoSheet.getRange('A2').activate(); 
+    videoSheet.getRange('A2').activate();
   } finally {
     if (lock) {
       lock.releaseLock();
@@ -315,18 +617,38 @@ function checkNewVideos() {
 }
 
 /**
- * Formats the widest expected overnight maintenance window into the given timezone.
+ * Formats the widest expected overnight maintenance window (8 PM to 7 AM ET)
+ * into the given timezone using the DST state of `referenceDate`.
  *
  * @param {string} [timeZone] - The IANA timezone string (e.g., 'America/New_York').
+ * @param {Date} [referenceDate] - Optional reference date for DST evaluation.
  * @return {string} Formatted time window (e.g., '8 PM to 7 AM EST' or '8 PM to 7 AM ET').
  */
-function formatMaintenanceWindow(timeZone) {
+function formatMaintenanceWindow(timeZone, referenceDate) {
   if (!timeZone || typeof timeZone !== 'string' || !timeZone.trim()) {
     return '8 PM to 7 AM ET';
   }
   try {
-    const dStart = new Date('2026-01-15T01:00:00Z');
-    const dEnd = new Date('2026-01-15T12:00:00Z');
+    const ref = (referenceDate instanceof Date && !isNaN(referenceDate.getTime()))
+      ? referenceDate
+      : new Date();
+    const nyDateParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(ref);
+    const nyMap = {};
+    for (let i = 0; i < nyDateParts.length; i++) {
+      nyMap[nyDateParts[i].type] = nyDateParts[i].value;
+    }
+    const year = parseInt(nyMap.year, 10);
+    const month = parseInt(nyMap.month, 10);
+    const day = parseInt(nyMap.day, 10);
+
+    const dStart = zonedDateTimeToUtc(year, month, day, 20, 0, 0, 0, 'America/New_York');
+    const dEnd = zonedDateTimeToUtc(year, month, day, 7, 0, 0, 0, 'America/New_York');
+
     const tz = timeZone.trim();
     const formatterHour = new Intl.DateTimeFormat('en-US', {
       timeZone: tz,
@@ -344,24 +666,62 @@ function formatMaintenanceWindow(timeZone) {
 }
 
 /**
- * Returns a user-friendly alert message for RSS fetch failures.
+ * Returns an actionable, user-friendly alert message for RSS fetch failures.
  *
- * @param {number} statusCode - HTTP status code from the fetch response.
+ * @param {Array<{channelId: string, statusCode: number}>} failures - Unresolved fetch failures.
  * @param {string} [timeZone] - The IANA timezone string.
+ * @param {Date} [referenceDate] - Optional reference date for DST evaluation.
  * @return {string} User-facing alert message.
  */
-function formatFetchErrorAlert(statusCode, timeZone) {
-  if (statusCode === 404 || (typeof statusCode === 'number' && statusCode >= 500)) {
-    const windowStr = formatMaintenanceWindow(timeZone);
-    return `YouTube servers appear to be undergoing routine overnight maintenance (typically ${windowStr}). No videos were missed. Please try checking again later.`;
+function formatFetchErrorAlert(failures, timeZone, referenceDate) {
+  const failureList = Array.isArray(failures) ? failures.filter(Boolean) : [];
+  if (failureList.length === 0) {
+    return 'Unable to check for new videos right now. No videos were missed. Please try again later.';
   }
-  return `Unable to check for new videos right now (Error ${statusCode}). Please try again later.`;
+
+  const first = failureList[0];
+  let detail;
+  if (failureList.length === 1) {
+    detail = `HTTP ${first.statusCode} for channel ${first.channelId}`;
+  } else {
+    const shown = failureList
+      .slice(0, 3)
+      .map(f => `${f.channelId} (HTTP ${f.statusCode})`)
+      .join(', ');
+    const remaining = failureList.length > 3 ? ` and ${failureList.length - 3} more` : '';
+    detail = `${failureList.length} channels failed: ${shown}${remaining}`;
+  }
+
+  const all404 = failureList.every(f => f.statusCode === 404);
+  const hasServerError = failureList.some(f => typeof f.statusCode === 'number' && f.statusCode >= 500);
+  const hasRateLimit = failureList.some(f => f.statusCode === 429);
+
+  if (failureList.length === 1 && first.statusCode === 404) {
+    const windowStr = formatMaintenanceWindow(timeZone, referenceDate);
+    return `Unable to fetch the RSS feed for channel ${first.channelId} (HTTP 404). This channel may have been deleted or terminated (check https://www.youtube.com/channel/${encodeURIComponent(first.channelId)} and unsubscribe if it no longer exists), or YouTube servers may be undergoing routine overnight maintenance (typically ${windowStr}). No videos were missed. Please try again later.`;
+  }
+
+  if (hasServerError || (all404 && failureList.length > 1)) {
+    const windowStr = formatMaintenanceWindow(timeZone, referenceDate);
+    return `YouTube servers appear to be undergoing routine overnight maintenance (typically ${windowStr}). Details: ${detail}. No videos were missed. Please try checking again later.`;
+  }
+
+  if (hasRateLimit) {
+    return `YouTube temporarily rate-limited RSS feed requests (${detail}). No videos were missed. Please wait a few minutes and try again.`;
+  }
+
+  return `Unable to check for new videos right now (${detail}). No videos were missed. Please try again later.`;
 }
 
 if (typeof module !== 'undefined') {
   module.exports = {
     checkNewVideos,
     formatMaintenanceWindow,
-    formatFetchErrorAlert
+    formatFetchErrorAlert,
+    parseLastRunTime,
+    isRetryableRssStatus,
+    fetchRssBatchWithRetries,
+    RSS_LOOKBACK_MS,
+    RSS_RETRY_BACKOFF_MS
   };
 }

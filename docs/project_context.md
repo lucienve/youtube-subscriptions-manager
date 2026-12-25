@@ -54,23 +54,41 @@ bucketing, and allows the user to process them into playlists.
   `moveVideosByChannel`) acquire `LockService.getDocumentLock()` to prevent
   simultaneous runs from causing duplicate insertions, corrupting sheets, or
   burning quota.
-- **Strict RSS Error Abort:** Per intended design, any HTTP error, malformed
-  XML structure, or unparseable timestamp during RSS feed scanning aborts the
-  entire fetch run without advancing `Last Run Time`, guaranteeing no videos are
-  permanently missed.
-- **Nightly RSS Maintenance & Fail-Closed Safety:** YouTube's legacy Atom/RSS
-  feed infrastructure regularly experiences overnight maintenance and server
-  timeouts between roughly 8 PM and 7 AM ET, producing intermittent HTTP 404
-  and 500 responses on origin cache misses. The fetch workflow maintains strict
-  fail-closed safety by aborting immediately without updating `Last Run Time`
-  so no published videos are ever missed. The user-facing error dialog presents
-  a friendly, localized maintenance message (`formatFetchErrorAlert` and
-  `formatMaintenanceWindow`) while preserving detailed technical logs in
-  `console.error`.
-- **Timestamp & Timezone Safety:** `Last Run Time` is formatted and parsed
-  using the spreadsheet's timezone with an ISO-8601 offset
-  (`"yyyy-MM-dd'T'HH:mm:ssXXX"`), ensuring DST transitions or differences
-  between spreadsheet and script timezones do not shift fetch windows.
+- **Strict RSS Error Abort:** Per intended design, any unresolved HTTP error
+  (after targeted retries for transient failures), malformed XML structure, or
+  unparseable timestamp during RSS feed scanning aborts the entire fetch run
+  without advancing `Last Run Time`, guaranteeing no videos are permanently
+  missed.
+- **Nightly RSS Maintenance, Retry/Backoff & Diagnostics:** YouTube's legacy
+  Atom/RSS feed infrastructure regularly experiences overnight maintenance and
+  server timeouts between roughly 8 PM and 7 AM ET, producing intermittent HTTP
+  404, 429, and 5xx responses on origin cache misses. `fetchRssBatchWithRetries`
+  retries only failed URLs within each 20-channel batch for retryable statuses
+  (`404`, `429`, `>= 500`) with short backoff (`500 ms`, `1500 ms`), stopping
+  immediately if a non-retryable status appears. If failures persist, the run
+  aborts fail-closed without advancing `Last Run Time`, logs all failures to
+  `console.error`, and shows actionable diagnostics via `formatFetchErrorAlert`
+  (distinguishing a single-channel 404 with its channel URL from multi-channel
+  404s, 5xx outages, 429 rate limits, and other HTTP errors).
+  `formatMaintenanceWindow` computes the 8 PM to 7 AM ET window using the
+  reference date's DST state in `America/New_York` before localizing to the
+  spreadsheet timezone.
+- **Timestamp, Lookback & Timezone Safety:** `Last Run Time` is formatted with
+  an ISO-8601 offset (`"yyyy-MM-dd'T'HH:mm:ssXXX"`). Naive ISO strings without
+  an explicit offset are parsed in the spreadsheet's timezone via
+  `parseLastRunTime` and two-pass DST-aware conversion (`zonedDateTimeToUtc`).
+  Non-first runs scan with a 1-hour overlap buffer (`RSS_LOOKBACK_MS`) to catch
+  CDN-delayed videos, lazily deduplicate overlap-window candidates against
+  recent `History` entries (`[Date, Channel, Title]` with a 5-minute clock-skew
+  tolerance) before exiting early or calling the API, and enforce monotonic
+  `Last Run Time` updates on both exit paths so overlap videos never rewind the
+  cursor and empty first runs never format `null`.
+- **Duration Quota Brake & Deferred Model Build:** In `checkNewVideos`, the
+  `YouTube.Videos.list` duration batch loop checks `isQuotaExceededError(e)` and
+  breaks early so remaining batches are not sent after quota exhaustion.
+  `buildPredictionModel(ss)` is deferred until after `potentialVideos.length >
+  0` is confirmed and duration batches complete, avoiding wasted `History` reads
+  on aborted, cancelled, or zero-new-video runs.
 - **Inbox Deduplication & Column F Plain Text:** Incoming videos are
   deduplicated against existing IDs in Column F of `Videos`. Column F is
   explicitly formatted as Plain Text (`'@'`) before setting values so leading
