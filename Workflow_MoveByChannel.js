@@ -1,7 +1,10 @@
-// Version: 1.2
+// Version: 1.3
 // Purpose: Handles moving videos from a source playlist to a destination playlist (or Trash) filtered by channel.
 
 const DESTINATION_TRASH = '__TRASH__';
+const MOVE_MAX_BATCH_CAP = 90;
+const MOVE_DEFAULT_BATCH_CAP = 50;
+const MOVE_MAX_EXECUTION_MS = 270000;
 
 /**
  * Displays the HTML modal dialog for the user to move videos by channel.
@@ -28,7 +31,8 @@ function getUserPlaylists() {
       const response = YouTube.Playlists.list('snippet', {
         mine: true,
         maxResults: 50,
-        pageToken: pageToken
+        pageToken: pageToken,
+        fields: 'nextPageToken,items(id,snippet/title)'
       });
 
       if (response && response.items) {
@@ -103,12 +107,12 @@ function aggregateChannelsFromPlaylistItems(items) {
  */
 function filterPlaylistItemsToMove(items, targetChannelIds, batchCap) {
   if (!items || !Array.isArray(items)) {
-    return { itemsToMove: [], totalMatching: 0, remainingCount: 0, batchCap: 50 };
+    return { itemsToMove: [], totalMatching: 0, remainingCount: 0, batchCap: MOVE_DEFAULT_BATCH_CAP };
   }
 
-  const effectiveCap = (typeof batchCap === 'number' && batchCap > 0)
-    ? Math.min(Math.floor(batchCap), 100)
-    : 50;
+  const effectiveCap = (typeof batchCap === 'number' && !isNaN(batchCap) && batchCap > 0)
+    ? Math.min(Math.floor(batchCap), MOVE_MAX_BATCH_CAP)
+    : MOVE_DEFAULT_BATCH_CAP;
 
   const targetSet = new Set((targetChannelIds || []).map(id => String(id)));
 
@@ -132,9 +136,10 @@ function filterPlaylistItemsToMove(items, targetChannelIds, batchCap) {
 
 /**
  * Fetches all items in a playlist and groups them by uploader channel.
+ * Returns both channel summaries and compact normalized items for reuse on Move.
  *
  * @param {string} sourcePlaylistId - The YouTube Playlist ID to inspect.
- * @return {Array<Object>} Array of channel summaries { channelId, channelTitle, count }.
+ * @return {Object} Object with { channels: Array<Object>, items: Array<Object> }.
  */
 function getSourcePlaylistChannels(sourcePlaylistId) {
   if (!sourcePlaylistId) {
@@ -149,7 +154,8 @@ function getSourcePlaylistChannels(sourcePlaylistId) {
       const response = YouTube.PlaylistItems.list('snippet', {
         playlistId: sourcePlaylistId,
         maxResults: 50,
-        pageToken: pageToken
+        pageToken: pageToken,
+        fields: 'nextPageToken,items(id,snippet(videoOwnerChannelId,videoOwnerChannelTitle,resourceId/videoId))'
       });
 
       if (response && response.items) {
@@ -162,21 +168,35 @@ function getSourcePlaylistChannels(sourcePlaylistId) {
     throw new Error(`Error fetching playlist items: ${e.message}`, { cause: e });
   }
 
-  return aggregateChannelsFromPlaylistItems(allItems);
+  const channels = aggregateChannelsFromPlaylistItems(allItems);
+  const items = allItems.map(item => ({
+    id: (item && item.id) || null,
+    snippet: {
+      videoOwnerChannelId: (item && item.snippet && item.snippet.videoOwnerChannelId)
+        ? String(item.snippet.videoOwnerChannelId)
+        : 'UNKNOWN_CHANNEL',
+      resourceId: {
+        videoId: (item && item.snippet && item.snippet.resourceId && item.snippet.resourceId.videoId) || null
+      }
+    }
+  }));
+
+  return { channels: channels, items: items };
 }
 
 /**
  * Moves matching videos from the source playlist to the destination playlist.
  * Uses an insert-first order to prevent video loss.
- * Respects batch size cap and does NOT write to the History sheet.
+ * Respects batch size cap, elapsed-time limit, and does NOT write to the History sheet.
  *
  * @param {string} sourcePlaylistId - The ID of the playlist to move videos from.
  * @param {string} destinationPlaylistId - The ID of the playlist to receive videos.
  * @param {Array<string>} channelIds - Array of channel IDs whose videos should be moved.
- * @param {number} [batchCap=50] - Maximum number of videos to move in this run.
+ * @param {number} batchCap - Maximum number of videos to move in this run (defaults to 50 if invalid).
+ * @param {Array<Object>} scannedItems - Compact playlist items returned from getSourcePlaylistChannels.
  * @return {Object} Result summary object.
  */
-function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds, batchCap) {
+function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds, batchCap, scannedItems) {
   if (!sourcePlaylistId || !destinationPlaylistId) {
     throw new Error('Both source and destination playlists must be specified.');
   }
@@ -186,6 +206,9 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
   if (!Array.isArray(channelIds) || channelIds.length === 0) {
     throw new Error('At least one channel must be selected.');
   }
+  if (!Array.isArray(scannedItems)) {
+    throw new Error('Scanned playlist items are required. Please scan the source playlist first.');
+  }
 
   const lock = (typeof LockService !== 'undefined') ? LockService.getDocumentLock() : null;
   if (lock && !lock.tryLock(0)) {
@@ -193,33 +216,11 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
   }
 
   try {
+    const startTimeMs = Date.now();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    ss.toast('Fetching playlist items...', 'Move Videos');
+    const isTrash = (destinationPlaylistId === DESTINATION_TRASH);
 
-    const allItems = [];
-    let pageToken = '';
-    let scanPages = 0;
-
-    try {
-      do {
-        const response = YouTube.PlaylistItems.list('snippet', {
-          playlistId: sourcePlaylistId,
-          maxResults: 50,
-          pageToken: pageToken
-        });
-        scanPages++;
-
-        if (response && response.items) {
-          allItems.push(...response.items);
-        }
-        pageToken = response ? response.nextPageToken : null;
-      } while (pageToken);
-    } catch (e) {
-      console.error(`Error reading source playlist: ${e.message}`);
-      throw new Error(`Failed to read source playlist: ${e.message}`, { cause: e });
-    }
-
-    const filtered = filterPlaylistItemsToMove(allItems, channelIds, batchCap);
+    const filtered = filterPlaylistItemsToMove(scannedItems, channelIds, batchCap);
     const itemsToMove = filtered.itemsToMove;
     const totalMatching = filtered.totalMatching;
 
@@ -231,32 +232,47 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
         totalMatching: 0,
         remainingCount: 0,
         incomplete: false,
+        isTrash: isTrash,
+        quotaExceeded: false,
         reason: null,
-        estimatedQuotaUsed: scanPages
+        errors: [],
+        partialFailures: [],
+        estimatedQuotaUsed: 0
       };
     }
 
-    const isTrash = (destinationPlaylistId === DESTINATION_TRASH);
-    const costPerVideo = isTrash ? 50 : 100;
+    let insertedCount = 0;
+    let removedCount = 0;
     let movedCount = 0;
     let quotaExceeded = false;
     let abortReason = null;
     const errors = [];
+    const partialFailures = [];
 
     const actionVerb = isTrash ? 'Removing' : 'Moving';
     ss.toast(`${actionVerb} ${itemsToMove.length} of ${totalMatching} matching videos...`, 'Processing');
 
     for (let i = 0; i < itemsToMove.length; i++) {
-      const item = itemsToMove[i];
-      const videoId = item.snippet && item.snippet.resourceId && item.snippet.resourceId.videoId;
+      if (Date.now() - startTimeMs >= MOVE_MAX_EXECUTION_MS) {
+        abortReason = 'time_limit_reached';
+        break;
+      }
 
-      if (!videoId) {
+      const item = itemsToMove[i];
+      if (!item || !item.id) {
+        errors.push(`Item at index ${i} had no valid playlist item ID`);
+        continue;
+      }
+
+      const videoId = item.snippet && item.snippet.resourceId && item.snippet.resourceId.videoId;
+      if (!isTrash && !videoId) {
         errors.push(`Item ${item.id} had no valid videoId`);
         continue;
       }
 
-      try {
-        if (!isTrash) {
+      let inserted = false;
+      if (!isTrash) {
+        try {
           // Step 1: Insert into destination playlist
           YouTube.PlaylistItems.insert({
             snippet: {
@@ -267,28 +283,55 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
               }
             }
           }, 'snippet');
+          inserted = true;
+          insertedCount++;
+        } catch (err) {
+          const errMsg = (err && err.message) ? err.message : String(err);
+          console.error(`Error inserting item ${item.id} (${videoId}): ${errMsg}`);
+          errors.push(`Insert failed for ${videoId}: ${errMsg}`);
 
-          if (typeof Utilities !== 'undefined' && Utilities.sleep) {
-            Utilities.sleep(150);
+          if (isQuotaExceededError(err)) {
+            quotaExceeded = true;
+            abortReason = 'quota_exceeded';
+            break;
           }
+          continue;
         }
-
-        // Step 2: Remove from source playlist
-        YouTube.PlaylistItems.remove(item.id);
-        movedCount++;
 
         if (typeof Utilities !== 'undefined' && Utilities.sleep) {
           Utilities.sleep(150);
         }
+      }
+
+      try {
+        // Step 2: Remove from source playlist
+        YouTube.PlaylistItems.remove(item.id);
+        removedCount++;
+        movedCount++;
       } catch (err) {
-        console.error(`Error processing item ${item.id} (${videoId}): ${err.message}`);
-        errors.push(err.message);
+        const errMsg = (err && err.message) ? err.message : String(err);
+        console.error(`Error removing item ${item.id} (${videoId || 'unknown'}): ${errMsg}`);
+        if (inserted) {
+          partialFailures.push({
+            itemId: item.id,
+            videoId: videoId,
+            error: errMsg
+          });
+          errors.push(`Video ${videoId} was added to destination but could not be removed from source (${errMsg}). Re-running will create a duplicate.`);
+        } else {
+          errors.push(`Remove failed for item ${item.id}: ${errMsg}`);
+        }
 
         if (isQuotaExceededError(err)) {
           quotaExceeded = true;
           abortReason = 'quota_exceeded';
           break;
         }
+        continue;
+      }
+
+      if (typeof Utilities !== 'undefined' && Utilities.sleep) {
+        Utilities.sleep(150);
       }
 
       if ((i + 1) % 5 === 0 || (i + 1) === itemsToMove.length) {
@@ -308,12 +351,15 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
       }
     }
 
-    const estimatedQuotaUsed = (movedCount * costPerVideo) + scanPages;
+    const estimatedQuotaUsed = (insertedCount * 50) + (removedCount * 50);
 
     const actionDone = isTrash ? 'Removed' : 'Moved';
     let toastMsg = `${actionDone} ${movedCount} videos.`;
     if (incomplete) {
       toastMsg += ` (Partial: ${remainingCount} remain)`;
+    }
+    if (partialFailures.length > 0) {
+      toastMsg += ` (${partialFailures.length} duplicated: remove failed)`;
     }
     ss.toast(toastMsg, 'Complete', 8);
 
@@ -327,6 +373,7 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
       quotaExceeded: quotaExceeded,
       reason: abortReason,
       errors: errors,
+      partialFailures: partialFailures,
       estimatedQuotaUsed: estimatedQuotaUsed
     };
   } finally {
@@ -339,6 +386,8 @@ function moveVideosByChannel(sourcePlaylistId, destinationPlaylistId, channelIds
 if (typeof module !== 'undefined') {
   module.exports = {
     DESTINATION_TRASH,
+    MOVE_MAX_BATCH_CAP,
+    MOVE_MAX_EXECUTION_MS,
     showMoveByChannelDialog,
     getUserPlaylists,
     aggregateChannelsFromPlaylistItems,

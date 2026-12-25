@@ -114,16 +114,31 @@ bucketing, and allows the user to process them into playlists.
   batches updates and inserts directly above the `"Playlist Name"` /
   `"Playlist ID"` headers in minimal `setValues` calls.
 - **Move Videos by Channel Guardrails & Reliability:**
-  - **Ownership Scope:** Queries
-    `YouTube.Playlists.list('snippet', { mine: true })` to dynamically list
-    all playlists owned by the authenticated account.
-  - **Insert-First Transactional Pattern:** Inserts into destination playlist
-    before removing from source to prevent video loss.
+  - **Ownership Scope & Partial Fields:** Queries `YouTube.Playlists.list` and
+    `YouTube.PlaylistItems.list` with partial-response `fields` masks to list
+    all playlists owned by the authenticated account and reduce payload size.
+  - **Single-Scan Snapshot:** `getSourcePlaylistChannels` returns compact
+    normalized items alongside channel summaries, and `moveVideosByChannel`
+    consumes that snapshot instead of re-scanning the source playlist.
+    Trade-off: external edits between Scan and Move can cause `remove(item.id)`
+    to fail after `insert`, which is caught and surfaced via `partialFailures`,
+    and the dialog clears the snapshot on completion to avoid stale retries.
+  - **Quota & Timeout Safety:** Enforces `MOVE_MAX_BATCH_CAP` (`90` videos,
+    `9,000` units max for moves) and stops cleanly at a 4.5-minute elapsed-time
+    guard (`MOVE_MAX_EXECUTION_MS`) before Apps Script's 6-minute hard cutoff.
+  - **Insert-First Transactional Pattern & Partial-Failure Tracking:** Inserts
+    into the destination playlist before removing from source to prevent video
+    loss, and wraps `insert` and `remove` separately so `estimatedQuotaUsed`
+    counts spent units accurately (`insertedCount * 50 + removedCount * 50`).
+    If `insert` succeeds and `remove` fails, the item is recorded in
+    `partialFailures` and surfaced with a duplicate-risk warning.
   - **Trash Destination:** Supports a 'Trash' action that removes matching
-    videos from source without adding them anywhere else (50 units/video).
+    videos from source without adding them anywhere else (50 units/video),
+    requiring only `item.id` so unavailable entries missing `videoId` can still
+    be removed.
   - **Error Differentiation:** Distinguishes item-level failures
-    (`reason = 'item_errors'`) from `batch_cap_reached` so private/deleted video
-    failures are surfaced transparently.
+    (`reason = 'item_errors'`), `time_limit_reached`, `quota_exceeded`, and
+    `batch_cap_reached` so outcomes are surfaced transparently in the dialog.
   - **History Bypass:** Out-of-band reorganizing bypasses the `History` sheet to
     avoid polluting the inbox prediction model.
 

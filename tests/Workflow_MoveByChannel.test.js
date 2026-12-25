@@ -3,8 +3,12 @@ global.isQuotaExceededError = isQuotaExceededError;
 
 const {
   DESTINATION_TRASH,
+  MOVE_MAX_BATCH_CAP,
+  MOVE_MAX_EXECUTION_MS,
+  getUserPlaylists,
   aggregateChannelsFromPlaylistItems,
   filterPlaylistItemsToMove,
+  getSourcePlaylistChannels,
   moveVideosByChannel
 } = require('../Workflow_MoveByChannel');
 
@@ -127,33 +131,134 @@ describe('filterPlaylistItemsToMove', () => {
     expect(res.batchCap).toBe(2);
   });
 
-  it('clamps batchCap to 100 maximum and defaults to 50 for invalid input', () => {
+  it('clamps batchCap to 90 maximum and defaults to 50 for invalid input', () => {
     const resOver = filterPlaylistItemsToMove(sampleItems, ['UC_A'], 250);
-    expect(resOver.batchCap).toBe(100);
+    expect(resOver.batchCap).toBe(MOVE_MAX_BATCH_CAP);
+    expect(resOver.batchCap).toBe(90);
 
     const resInvalid = filterPlaylistItemsToMove(sampleItems, ['UC_A'], -5);
     expect(resInvalid.batchCap).toBe(50);
+
+    const resNaN = filterPlaylistItemsToMove(sampleItems, ['UC_A'], NaN);
+    expect(resNaN.batchCap).toBe(50);
   });
 });
 
 describe('moveVideosByChannel parameter validation', () => {
   it('throws error when source or destination playlist ID is missing', () => {
-    expect(() => moveVideosByChannel('', 'PL_DEST', ['UC_A'], 50))
+    expect(() => moveVideosByChannel('', 'PL_DEST', ['UC_A'], 50, []))
       .toThrow('Both source and destination playlists must be specified.');
-    expect(() => moveVideosByChannel('PL_SRC', '', ['UC_A'], 50))
+    expect(() => moveVideosByChannel('PL_SRC', '', ['UC_A'], 50, []))
       .toThrow('Both source and destination playlists must be specified.');
   });
 
   it('throws error when source and destination are the same playlist', () => {
-    expect(() => moveVideosByChannel('PL_SAME', 'PL_SAME', ['UC_A'], 50))
+    expect(() => moveVideosByChannel('PL_SAME', 'PL_SAME', ['UC_A'], 50, []))
       .toThrow('Source and destination playlists cannot be the same playlist.');
   });
 
   it('throws error when channelIds is empty or not an array', () => {
-    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', [], 50))
+    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', [], 50, []))
       .toThrow('At least one channel must be selected.');
-    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', null, 50))
+    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', null, 50, []))
       .toThrow('At least one channel must be selected.');
+  });
+
+  it('throws error when scannedItems is missing or not an array', () => {
+    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50))
+      .toThrow('Scanned playlist items are required. Please scan the source playlist first.');
+    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, null))
+      .toThrow('Scanned playlist items are required. Please scan the source playlist first.');
+  });
+});
+
+describe('getUserPlaylists and getSourcePlaylistChannels', () => {
+  beforeEach(() => {
+    global.YouTube = {
+      Playlists: {
+        list: jest.fn()
+      },
+      PlaylistItems: {
+        list: jest.fn()
+      }
+    };
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('fetches user playlists using partial fields mask and sorts alphabetically', () => {
+    global.YouTube.Playlists.list.mockReturnValue({
+      items: [
+        { id: 'pl_2', snippet: { title: 'Zeta List' } },
+        { id: 'pl_1', snippet: { title: 'Alpha List' } }
+      ],
+      nextPageToken: null
+    });
+
+    const result = getUserPlaylists();
+
+    expect(global.YouTube.Playlists.list).toHaveBeenCalledWith('snippet', {
+      mine: true,
+      maxResults: 50,
+      pageToken: '',
+      fields: 'nextPageToken,items(id,snippet/title)'
+    });
+    expect(result).toEqual([
+      { id: 'pl_1', title: 'Alpha List' },
+      { id: 'pl_2', title: 'Zeta List' }
+    ]);
+  });
+
+  it('fetches source playlist channels using fields mask and returns normalized compact items', () => {
+    global.YouTube.PlaylistItems.list.mockReturnValue({
+      items: [
+        {
+          id: 'item1',
+          snippet: {
+            videoOwnerChannelId: 'UC_A',
+            videoOwnerChannelTitle: 'Channel Alpha',
+            resourceId: { videoId: 'v1' },
+            description: 'Should be dropped in compact item'
+          }
+        },
+        {
+          id: 'item2',
+          snippet: {}
+        }
+      ],
+      nextPageToken: null
+    });
+
+    const result = getSourcePlaylistChannels('PL_SRC');
+
+    expect(global.YouTube.PlaylistItems.list).toHaveBeenCalledWith('snippet', {
+      playlistId: 'PL_SRC',
+      maxResults: 50,
+      pageToken: '',
+      fields: 'nextPageToken,items(id,snippet(videoOwnerChannelId,videoOwnerChannelTitle,resourceId/videoId))'
+    });
+    expect(result.channels).toEqual([
+      { channelId: 'UC_A', channelTitle: 'Channel Alpha', count: 1 },
+      { channelId: 'UNKNOWN_CHANNEL', channelTitle: 'Unknown / Unavailable Channel', count: 1 }
+    ]);
+    expect(result.items).toEqual([
+      {
+        id: 'item1',
+        snippet: {
+          videoOwnerChannelId: 'UC_A',
+          resourceId: { videoId: 'v1' }
+        }
+      },
+      {
+        id: 'item2',
+        snippet: {
+          videoOwnerChannelId: 'UNKNOWN_CHANNEL',
+          resourceId: { videoId: null }
+        }
+      }
+    ]);
   });
 });
 
@@ -174,6 +279,9 @@ describe('DESTINATION_TRASH and moveVideosByChannel execution', () => {
       }))
     };
     global.YouTube = {
+      Playlists: {
+        list: jest.fn()
+      },
       PlaylistItems: {
         list: jest.fn(),
         insert: jest.fn(),
@@ -182,44 +290,105 @@ describe('DESTINATION_TRASH and moveVideosByChannel execution', () => {
     };
   });
 
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('exports DESTINATION_TRASH constant as __TRASH__', () => {
     expect(DESTINATION_TRASH).toBe('__TRASH__');
   });
 
-  it('removes videos without inserting when destination is DESTINATION_TRASH', () => {
-    global.YouTube.PlaylistItems.list.mockReturnValue({
-      items: [
-        { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } },
-        { id: 'item2', snippet: { videoOwnerChannelId: 'UC_B', resourceId: { videoId: 'v2' } } }
-      ],
-      nextPageToken: null
-    });
+  it('returns consistent result shape when no items match', () => {
+    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UC_NONE'], 50, [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } }
+    ]);
 
-    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UC_A'], 50);
+    expect(res).toEqual({
+      success: true,
+      movedCount: 0,
+      totalMatching: 0,
+      remainingCount: 0,
+      incomplete: false,
+      isTrash: true,
+      quotaExceeded: false,
+      reason: null,
+      errors: [],
+      partialFailures: [],
+      estimatedQuotaUsed: 0
+    });
+    expect(global.YouTube.PlaylistItems.list).not.toHaveBeenCalled();
+    expect(mockLock.releaseLock).toHaveBeenCalled();
+  });
+
+  it('removes videos without inserting or re-scanning when destination is DESTINATION_TRASH', () => {
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } },
+      { id: 'item2', snippet: { videoOwnerChannelId: 'UC_B', resourceId: { videoId: 'v2' } } }
+    ];
+
+    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UC_A'], 50, scannedItems);
 
     expect(res.success).toBe(true);
     expect(res.isTrash).toBe(true);
     expect(res.movedCount).toBe(1);
     expect(res.remainingCount).toBe(0);
+    expect(res.partialFailures).toEqual([]);
+    expect(global.YouTube.PlaylistItems.list).not.toHaveBeenCalled();
     expect(global.YouTube.PlaylistItems.insert).not.toHaveBeenCalled();
     expect(global.YouTube.PlaylistItems.remove).toHaveBeenCalledWith('item1');
-    expect(res.estimatedQuotaUsed).toBe(51);
+    expect(res.estimatedQuotaUsed).toBe(50);
     expect(mockLock.releaseLock).toHaveBeenCalled();
   });
 
-  it('inserts and removes videos when destination is a normal playlist', () => {
-    global.YouTube.PlaylistItems.list.mockReturnValue({
-      items: [
-        { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } }
-      ],
-      nextPageToken: null
-    });
+  it('allows trashing items missing videoId while requiring item.id', () => {
+    const scannedItems = [
+      { id: 'item_no_vid', snippet: { videoOwnerChannelId: 'UNKNOWN_CHANNEL', resourceId: { videoId: null } } },
+      { id: null, snippet: { videoOwnerChannelId: 'UNKNOWN_CHANNEL', resourceId: { videoId: 'v2' } } },
+      null
+    ];
 
-    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50);
+    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UNKNOWN_CHANNEL'], 50, scannedItems);
+
+    expect(res.movedCount).toBe(1);
+    expect(res.remainingCount).toBe(2);
+    expect(res.incomplete).toBe(true);
+    expect(res.reason).toBe('item_errors');
+    expect(res.errors).toHaveLength(2);
+    expect(res.estimatedQuotaUsed).toBe(50);
+    expect(global.YouTube.PlaylistItems.remove).toHaveBeenCalledTimes(1);
+    expect(global.YouTube.PlaylistItems.remove).toHaveBeenCalledWith('item_no_vid');
+  });
+
+  it('skips items missing videoId or id when moving to a playlist', () => {
+    const scannedItems = [
+      { id: 'item_no_vid', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: null } } },
+      { id: null, snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v2' } } }
+    ];
+
+    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, scannedItems);
+
+    expect(res.movedCount).toBe(0);
+    expect(res.remainingCount).toBe(2);
+    expect(res.incomplete).toBe(true);
+    expect(res.reason).toBe('item_errors');
+    expect(res.errors).toHaveLength(2);
+    expect(res.estimatedQuotaUsed).toBe(0);
+    expect(global.YouTube.PlaylistItems.insert).not.toHaveBeenCalled();
+    expect(global.YouTube.PlaylistItems.remove).not.toHaveBeenCalled();
+  });
+
+  it('inserts and removes videos without re-scanning when destination is a normal playlist', () => {
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } }
+    ];
+
+    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, scannedItems);
 
     expect(res.success).toBe(true);
     expect(res.isTrash).toBe(false);
     expect(res.movedCount).toBe(1);
+    expect(res.partialFailures).toEqual([]);
+    expect(global.YouTube.PlaylistItems.list).not.toHaveBeenCalled();
     expect(global.YouTube.PlaylistItems.insert).toHaveBeenCalledWith({
       snippet: {
         playlistId: 'PL_DEST',
@@ -230,52 +399,119 @@ describe('DESTINATION_TRASH and moveVideosByChannel execution', () => {
       }
     }, 'snippet');
     expect(global.YouTube.PlaylistItems.remove).toHaveBeenCalledWith('item1');
-    expect(res.estimatedQuotaUsed).toBe(101);
+    expect(res.estimatedQuotaUsed).toBe(100);
     expect(mockLock.releaseLock).toHaveBeenCalled();
   });
 
-  it('sets reason to item_errors when individual item operations fail', () => {
-    global.YouTube.PlaylistItems.list.mockReturnValue({
-      items: [
-        { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } }
-      ],
-      nextPageToken: null
-    });
+  it('sets reason to item_errors when individual insert operations fail', () => {
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } }
+    ];
     global.YouTube.PlaylistItems.insert.mockImplementation(() => {
       throw new Error('videoNotFound');
     });
 
-    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50);
+    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, scannedItems);
 
     expect(res.incomplete).toBe(true);
     expect(res.movedCount).toBe(0);
     expect(res.remainingCount).toBe(1);
     expect(res.reason).toBe('item_errors');
     expect(res.errors).toHaveLength(1);
+    expect(res.partialFailures).toEqual([]);
+    expect(res.estimatedQuotaUsed).toBe(0);
     expect(mockLock.releaseLock).toHaveBeenCalled();
   });
 
-  it('sets reason to batch_cap_reached when matching exceeds batchCap and items succeed', () => {
-    global.YouTube.PlaylistItems.list.mockReturnValue({
-      items: [
-        { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } },
-        { id: 'item2', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v2' } } }
-      ],
-      nextPageToken: null
+  it('tracks partial failure and spent quota when insert succeeds and remove fails', () => {
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } }
+    ];
+    global.YouTube.PlaylistItems.remove.mockImplementation(() => {
+      throw new Error('playlistItemNotFound');
     });
 
-    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UC_A'], 1);
+    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, scannedItems);
+
+    expect(res.incomplete).toBe(true);
+    expect(res.movedCount).toBe(0);
+    expect(res.remainingCount).toBe(1);
+    expect(res.reason).toBe('item_errors');
+    expect(res.quotaExceeded).toBe(false);
+    expect(res.estimatedQuotaUsed).toBe(50);
+    expect(res.partialFailures).toEqual([
+      { itemId: 'item1', videoId: 'v1', error: 'playlistItemNotFound' }
+    ]);
+    expect(res.errors).toHaveLength(1);
+    expect(res.errors[0]).toContain('Re-running will create a duplicate');
+    expect(mockLock.releaseLock).toHaveBeenCalled();
+  });
+
+  it('stops immediately and records partial failure when remove fails with quotaExceeded', () => {
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } },
+      { id: 'item2', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v2' } } }
+    ];
+    global.YouTube.PlaylistItems.remove.mockImplementation(() => {
+      throw new Error('quotaExceeded');
+    });
+
+    const res = moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, scannedItems);
+
+    expect(res.incomplete).toBe(true);
+    expect(res.movedCount).toBe(0);
+    expect(res.remainingCount).toBe(2);
+    expect(res.quotaExceeded).toBe(true);
+    expect(res.reason).toBe('quota_exceeded');
+    expect(res.estimatedQuotaUsed).toBe(50);
+    expect(res.partialFailures).toEqual([
+      { itemId: 'item1', videoId: 'v1', error: 'quotaExceeded' }
+    ]);
+    expect(global.YouTube.PlaylistItems.insert).toHaveBeenCalledTimes(1);
+    expect(global.YouTube.PlaylistItems.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops cleanly when elapsed time reaches MOVE_MAX_EXECUTION_MS', () => {
+    const dateSpy = jest.spyOn(Date, 'now')
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(1000)
+      .mockReturnValueOnce(MOVE_MAX_EXECUTION_MS + 1);
+
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } },
+      { id: 'item2', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v2' } } }
+    ];
+
+    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UC_A'], 50, scannedItems);
+
+    expect(dateSpy).toHaveBeenCalled();
+    expect(res.incomplete).toBe(true);
+    expect(res.movedCount).toBe(1);
+    expect(res.remainingCount).toBe(1);
+    expect(res.reason).toBe('time_limit_reached');
+    expect(res.estimatedQuotaUsed).toBe(50);
+    expect(global.YouTube.PlaylistItems.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('sets reason to batch_cap_reached when matching exceeds batchCap and items succeed', () => {
+    const scannedItems = [
+      { id: 'item1', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v1' } } },
+      { id: 'item2', snippet: { videoOwnerChannelId: 'UC_A', resourceId: { videoId: 'v2' } } }
+    ];
+
+    const res = moveVideosByChannel('PL_SRC', DESTINATION_TRASH, ['UC_A'], 1, scannedItems);
 
     expect(res.incomplete).toBe(true);
     expect(res.movedCount).toBe(1);
     expect(res.remainingCount).toBe(1);
     expect(res.reason).toBe('batch_cap_reached');
+    expect(res.estimatedQuotaUsed).toBe(50);
   });
 
   it('throws error if LockService cannot acquire lock', () => {
     mockLock.tryLock.mockReturnValue(false);
 
-    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50))
+    expect(() => moveVideosByChannel('PL_SRC', 'PL_DEST', ['UC_A'], 50, []))
       .toThrow('Another YouTube Tools operation is currently running');
   });
 });

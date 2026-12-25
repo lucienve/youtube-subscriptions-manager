@@ -70,8 +70,12 @@
         cursor: pointer;
         border-radius: 4px;
       }
-      .btn-secondary:hover {
+      .btn-secondary:hover:not(:disabled) {
         background-color: #e8eaed;
+      }
+      .btn-secondary:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
       }
       .channel-list-container {
         max-height: 160px;
@@ -154,6 +158,30 @@
         border: 1px solid #c5221f;
         color: #c5221f;
       }
+      .partial-failure-warning {
+        background-color: #fce8e6;
+        border: 1px solid #d93025;
+        border-radius: 4px;
+        color: #c5221f;
+        padding: 8px 10px;
+        margin-top: 8px;
+        font-size: 12px;
+      }
+      .error-summary {
+        margin-top: 8px;
+        font-size: 12px;
+      }
+      .error-list {
+        max-height: 100px;
+        overflow-y: auto;
+        margin: 6px 0 0 0;
+        padding-left: 18px;
+        font-size: 12px;
+      }
+      .error-list li {
+        margin-bottom: 2px;
+        word-break: break-word;
+      }
       #scanStatus {
         font-size: 12px;
         color: #5f6368;
@@ -169,7 +197,7 @@
     <div class="section">
       <h3>1. Select Source Playlist</h3>
       <div class="form-group">
-        <select id="sourcePlaylistSelect" aria-label="Select source playlist">
+        <select id="sourcePlaylistSelect" aria-label="Select source playlist" onchange="onSourcePlaylistChanged()">
           <option value="">Loading your playlists...</option>
         </select>
       </div>
@@ -183,8 +211,8 @@
       <div class="channel-toolbar">
         <input type="text" id="channelSearch" placeholder="Search channels..." oninput="filterChannelList()" style="width: 55%;" aria-label="Search channels">
         <div>
-          <button type="button" class="btn-secondary" onclick="setSelectAll(true)">All</button>
-          <button type="button" class="btn-secondary" onclick="setSelectAll(false)">None</button>
+          <button type="button" id="selectAllBtn" class="btn-secondary" onclick="setSelectAll(true)">All</button>
+          <button type="button" id="selectNoneBtn" class="btn-secondary" onclick="setSelectAll(false)">None</button>
         </div>
       </div>
       <div id="channelList" class="channel-list-container">
@@ -206,7 +234,7 @@
       </div>
       <div class="form-group">
         <label for="batchCapInput">Batch Size Cap (Videos to move in this run):</label>
-        <input type="number" id="batchCapInput" value="50" min="1" max="100" oninput="updateQuotaEstimate()">
+        <input type="number" id="batchCapInput" value="50" min="1" max="90" oninput="updateQuotaEstimate()">
       </div>
       <div id="quotaBox" class="quota-box">
         <div id="quotaText">Moving 0 videos will use ~0 quota units.</div>
@@ -220,14 +248,72 @@
     <div id="resultContainer" class="hidden" role="status" aria-live="polite"></div>
 
     <script>
+      const MAX_BATCH_CAP = 90;
+      const DEFAULT_BATCH_CAP = 50;
       let userPlaylists = [];
       let currentChannels = [];
+      let scannedItems = [];
+      let isMoving = false;
+      let isScanning = false;
 
       // Initialize playlists on load
       google.script.run
         .withSuccessHandler(onPlaylistsLoaded)
         .withFailureHandler(onPlaylistsError)
         .getUserPlaylists();
+
+      function setStep1Disabled(disabled) {
+        const sourceSelect = document.getElementById('sourcePlaylistSelect');
+        const scanBtn = document.getElementById('scanBtn');
+        sourceSelect.disabled = disabled;
+        scanBtn.disabled = disabled || !sourceSelect.value;
+      }
+
+      function setStep2And3Disabled(disabled) {
+        document.getElementById('channelSearch').disabled = disabled;
+        document.getElementById('selectAllBtn').disabled = disabled;
+        document.getElementById('selectNoneBtn').disabled = disabled;
+        const checkboxes = document.querySelectorAll('#channelList input[type="checkbox"]');
+        checkboxes.forEach(cb => {
+          cb.disabled = disabled;
+        });
+        document.getElementById('destPlaylistSelect').disabled = disabled;
+        document.getElementById('batchCapInput').disabled = disabled;
+        if (disabled) {
+          document.getElementById('moveBtn').disabled = true;
+        }
+      }
+
+      function resetScanState() {
+        currentChannels = [];
+        scannedItems = [];
+
+        document.getElementById('channelSearch').value = '';
+        document.getElementById('channelList').innerHTML = '';
+        document.getElementById('selectionSummary').textContent = '0 channels selected (0 videos)';
+        document.getElementById('destPlaylistSelect').innerHTML = '<option value="">Select Destination Playlist</option>';
+        document.getElementById('quotaBox').className = 'quota-box';
+        document.getElementById('quotaText').textContent = 'Moving 0 videos will use ~0 quota units.';
+
+        const moveBtn = document.getElementById('moveBtn');
+        moveBtn.disabled = true;
+        moveBtn.textContent = 'Move Videos';
+        moveBtn.style.backgroundColor = '';
+
+        const scanStatus = document.getElementById('scanStatus');
+        scanStatus.textContent = '';
+        scanStatus.style.color = '#5f6368';
+
+        const resBox = document.getElementById('resultContainer');
+        resBox.innerHTML = '';
+        resBox.classList.add('hidden');
+
+        document.getElementById('channelSection').classList.add('hidden');
+        document.getElementById('destinationSection').classList.add('hidden');
+
+        // Ensure Step 2 & 3 controls are interactive again after a prior completed move
+        setStep2And3Disabled(false);
+      }
 
       function onPlaylistsLoaded(playlists) {
         userPlaylists = playlists || [];
@@ -246,7 +332,7 @@
           sourceSelect.appendChild(opt);
         });
 
-        document.getElementById('scanBtn').disabled = false;
+        document.getElementById('scanBtn').disabled = true;
       }
 
       function onPlaylistsError(err) {
@@ -256,12 +342,21 @@
         document.getElementById('scanStatus').style.color = '#c5221f';
       }
 
+      function onSourcePlaylistChanged() {
+        if (isMoving || isScanning) return;
+        resetScanState();
+        document.getElementById('scanBtn').disabled = !document.getElementById('sourcePlaylistSelect').value;
+      }
+
       function scanSourceChannels() {
+        if (isMoving || isScanning) return;
         const sourceId = document.getElementById('sourcePlaylistSelect').value;
         if (!sourceId) return;
 
-        document.getElementById('scanBtn').disabled = true;
-        document.getElementById('sourcePlaylistSelect').disabled = true;
+        resetScanState();
+        isScanning = true;
+        setStep1Disabled(true);
+
         const scanStatus = document.getElementById('scanStatus');
         scanStatus.textContent = 'Scanning playlist items and grouping channels...';
         scanStatus.style.color = '#5f6368';
@@ -272,17 +367,21 @@
           .getSourcePlaylistChannels(sourceId);
       }
 
-      function onChannelsScanned(channels) {
-        document.getElementById('scanStatus').textContent = '';
-        currentChannels = channels || [];
+      function onChannelsScanned(scanResult) {
+        isScanning = false;
+        setStep1Disabled(false);
+        const scanStatus = document.getElementById('scanStatus');
+        scanStatus.textContent = '';
+
+        currentChannels = (scanResult && Array.isArray(scanResult.channels)) ? scanResult.channels : [];
+        scannedItems = (scanResult && Array.isArray(scanResult.items)) ? scanResult.items : [];
 
         if (currentChannels.length === 0) {
-          document.getElementById('scanStatus').textContent = 'This playlist has no videos.';
-          document.getElementById('scanBtn').disabled = false;
-          document.getElementById('sourcePlaylistSelect').disabled = false;
+          scanStatus.textContent = 'This playlist has no videos.';
           return;
         }
 
+        setStep2And3Disabled(false);
         renderChannelList(currentChannels);
         populateDestPlaylists();
 
@@ -291,8 +390,8 @@
       }
 
       function onScanError(err) {
-        document.getElementById('scanBtn').disabled = false;
-        document.getElementById('sourcePlaylistSelect').disabled = false;
+        isScanning = false;
+        setStep1Disabled(false);
         const scanStatus = document.getElementById('scanStatus');
         scanStatus.textContent = 'Error: ' + err.message;
         scanStatus.style.color = '#c5221f';
@@ -349,6 +448,7 @@
       }
 
       function setSelectAll(checked) {
+        if (isMoving || isScanning) return;
         const checkboxes = document.querySelectorAll('#channelList input[type="checkbox"]');
         checkboxes.forEach(cb => {
           // Only check visible items if filtered
@@ -360,6 +460,7 @@
       }
 
       function onChannelSelectionChanged() {
+        if (isMoving || isScanning) return;
         const checkboxes = document.querySelectorAll('#channelList input[type="checkbox"]:checked');
         let totalVideos = 0;
         checkboxes.forEach(cb => {
@@ -422,24 +523,30 @@
       }
 
       function updateQuotaEstimate() {
+        const moveBtn = document.getElementById('moveBtn');
+        if (isMoving) {
+          moveBtn.disabled = true;
+          moveBtn.style.backgroundColor = '';
+          return;
+        }
+
         const destId = document.getElementById('destPlaylistSelect').value;
         const isTrash = (destId === '__TRASH__');
         const costPerVideo = isTrash ? 50 : 100;
 
-        const selectedChannels = getSelectedChannelIds();
         const selectedVideos = getSelectedVideosCount();
         const rawCap = parseInt(document.getElementById('batchCapInput').value, 10);
-        const batchCap = (!isNaN(rawCap) && rawCap > 0) ? Math.min(rawCap, 100) : 50;
+        const batchCap = (!isNaN(rawCap) && rawCap > 0) ? Math.min(rawCap, MAX_BATCH_CAP) : DEFAULT_BATCH_CAP;
 
         const videosToMove = Math.min(selectedVideos, batchCap);
         const quotaCost = videosToMove * costPerVideo;
 
         const quotaBox = document.getElementById('quotaBox');
         const quotaText = document.getElementById('quotaText');
-        const moveBtn = document.getElementById('moveBtn');
 
         if (selectedVideos === 0 || !destId) {
           moveBtn.disabled = true;
+          moveBtn.textContent = 'Move Videos';
           moveBtn.style.backgroundColor = '';
         } else {
           moveBtn.disabled = false;
@@ -481,6 +588,8 @@
       }
 
       function confirmAndMove() {
+        if (isMoving || isScanning) return;
+
         const sourceSelect = document.getElementById('sourcePlaylistSelect');
         const destSelect = document.getElementById('destPlaylistSelect');
         const sourceTitle = sourceSelect.options[sourceSelect.selectedIndex].text;
@@ -491,7 +600,7 @@
 
         const selectedVideos = getSelectedVideosCount();
         const rawCap = parseInt(document.getElementById('batchCapInput').value, 10);
-        const batchCap = (!isNaN(rawCap) && rawCap > 0) ? Math.min(rawCap, 100) : 50;
+        const batchCap = (!isNaN(rawCap) && rawCap > 0) ? Math.min(rawCap, MAX_BATCH_CAP) : DEFAULT_BATCH_CAP;
         const videosToMove = Math.min(selectedVideos, batchCap);
         const quotaCost = videosToMove * costPerVideo;
 
@@ -514,11 +623,11 @@
 
         if (!confirm(confirmMsg)) return;
 
-        // Disable UI
-        document.getElementById('moveBtn').disabled = true;
+        // Disable UI during move execution
+        isMoving = true;
+        setStep1Disabled(true);
+        setStep2And3Disabled(true);
         document.getElementById('moveBtn').style.backgroundColor = '';
-        document.getElementById('destPlaylistSelect').disabled = true;
-        document.getElementById('batchCapInput').disabled = true;
 
         const resBox = document.getElementById('resultContainer');
         resBox.className = 'result-box result-partial';
@@ -527,64 +636,166 @@
 
         const sourceId = sourceSelect.value;
         const channelIds = getSelectedChannelIds();
+        const selectedSet = new Set(channelIds);
+        const matchingItems = scannedItems.filter(item => {
+          const chId = (item && item.snippet && item.snippet.videoOwnerChannelId)
+            ? String(item.snippet.videoOwnerChannelId)
+            : 'UNKNOWN_CHANNEL';
+          return selectedSet.has(chId);
+        });
 
         google.script.run
           .withSuccessHandler(onMoveSuccess)
           .withFailureHandler(onMoveError)
-          .moveVideosByChannel(sourceId, destId, channelIds, batchCap);
+          .moveVideosByChannel(sourceId, destId, channelIds, batchCap, matchingItems);
+      }
+
+      function appendCloseButton(container) {
+        const closeBtn = document.createElement('button');
+        closeBtn.className = 'btn';
+        closeBtn.style.marginTop = '10px';
+        closeBtn.textContent = 'Close';
+        closeBtn.onclick = function() { google.script.host.close(); };
+        container.appendChild(closeBtn);
       }
 
       function onMoveSuccess(res) {
+        // Release move lock and clear stale snapshot before checking response validity
+        isMoving = false;
+        scannedItems = [];
+        setStep1Disabled(false);
+
         const resBox = document.getElementById('resultContainer');
         resBox.innerHTML = '';
 
         if (!res) {
           resBox.className = 'result-box result-error';
           resBox.textContent = 'Unexpected empty response from server.';
+          appendCloseButton(resBox);
           return;
         }
 
         const actionDone = res.isTrash ? 'Removal' : 'Move';
         const actionVerb = res.isTrash ? 'Removed' : 'Moved';
+        const partialFailures = Array.isArray(res.partialFailures) ? res.partialFailures : [];
+        const errors = Array.isArray(res.errors) ? res.errors : [];
+        const hasPartialFailures = partialFailures.length > 0;
 
-        if (res.incomplete) {
+        if (res.incomplete || hasPartialFailures) {
           resBox.className = 'result-box result-partial';
-          let html = '<strong>Partial ' + actionDone + ' Completed</strong><br>' +
-            actionVerb + ' ' + res.movedCount + ' of ' + res.totalMatching + ' matching videos.<br>' +
-            '<strong>' + res.remainingCount + ' matching videos remain</strong> in the source playlist.<br>';
 
+          const heading = document.createElement('strong');
+          heading.textContent = 'Partial ' + actionDone + ' Completed';
+          resBox.appendChild(heading);
+          resBox.appendChild(document.createElement('br'));
+
+          const summary = document.createTextNode(
+            actionVerb + ' ' + res.movedCount + ' of ' + res.totalMatching + ' matching videos.'
+          );
+          resBox.appendChild(summary);
+          resBox.appendChild(document.createElement('br'));
+
+          const remaining = document.createElement('strong');
+          remaining.textContent = res.remainingCount + ' matching videos remain';
+          resBox.appendChild(remaining);
+          resBox.appendChild(document.createTextNode(' in the source playlist.'));
+          resBox.appendChild(document.createElement('br'));
+
+          let reasonText = '';
           if (res.reason === 'batch_cap_reached') {
-            html += '<em>Reason: Batch size cap reached. You can run another batch after checking your daily quota.</em><br>';
+            reasonText = 'Reason: Batch size cap reached. Re-scan and run another batch after checking your daily quota.';
           } else if (res.reason === 'quota_exceeded') {
-            html += '<em>Reason: YouTube API daily quota reached. Please wait for your daily quota reset.</em><br>';
+            reasonText = 'Reason: YouTube API daily quota reached. Please wait for your daily quota reset.';
+          } else if (res.reason === 'time_limit_reached') {
+            reasonText = 'Reason: Execution time limit reached to avoid a timeout. Re-scan to continue remaining videos.';
           } else if (res.reason === 'item_errors') {
-            html += '<em>Reason: Some videos encountered errors during processing (e.g. private or unavailable videos).</em><br>';
+            reasonText = 'Reason: Some videos encountered errors during processing (e.g. private or unavailable videos).';
           }
 
-          html += '<small>Estimated quota units used: ~' + res.estimatedQuotaUsed + '</small>';
-          resBox.innerHTML = html;
+          if (reasonText) {
+            const reasonEl = document.createElement('em');
+            reasonEl.textContent = reasonText;
+            resBox.appendChild(reasonEl);
+            resBox.appendChild(document.createElement('br'));
+          }
         } else {
           resBox.className = 'result-box result-success';
-          resBox.innerHTML = '<strong>' + actionDone + ' Complete!</strong><br>' +
-            'Successfully ' + (res.isTrash ? 'removed' : 'moved') + ' all ' + res.movedCount + ' matching videos.<br>' +
-            '<small>Estimated quota units used: ~' + res.estimatedQuotaUsed + '</small>';
+
+          const heading = document.createElement('strong');
+          heading.textContent = actionDone + ' Complete!';
+          resBox.appendChild(heading);
+          resBox.appendChild(document.createElement('br'));
+
+          resBox.appendChild(document.createTextNode(
+            'Successfully ' + (res.isTrash ? 'removed' : 'moved') + ' all ' + res.movedCount + ' matching videos.'
+          ));
+          resBox.appendChild(document.createElement('br'));
         }
 
-        const closeBtn = document.createElement('button');
-        closeBtn.className = 'btn';
-        closeBtn.style.marginTop = '10px';
-        closeBtn.textContent = 'Close';
-        closeBtn.onclick = function() { google.script.host.close(); };
-        resBox.appendChild(closeBtn);
+        if (hasPartialFailures) {
+          const warnBox = document.createElement('div');
+          warnBox.className = 'partial-failure-warning';
+
+          const warnTitle = document.createElement('strong');
+          warnTitle.textContent =
+            'Warning: ' + partialFailures.length + ' video(s) were added to destination but not removed from source.';
+          warnBox.appendChild(warnTitle);
+          warnBox.appendChild(document.createElement('br'));
+
+          warnBox.appendChild(document.createTextNode(
+            'These videos currently exist in both playlists. Re-running Move will create another duplicate in the destination.'
+          ));
+
+          const pfList = document.createElement('ul');
+          pfList.className = 'error-list';
+          partialFailures.forEach(pf => {
+            const li = document.createElement('li');
+            const label = (pf && (pf.videoId || pf.itemId)) ? (pf.videoId || pf.itemId) : 'unknown';
+            const errText = (pf && pf.error) ? pf.error : 'Remove failed';
+            li.textContent = label + ': ' + errText;
+            pfList.appendChild(li);
+          });
+          warnBox.appendChild(pfList);
+          resBox.appendChild(warnBox);
+        }
+
+        if (errors.length > 0) {
+          const errSummary = document.createElement('div');
+          errSummary.className = 'error-summary';
+
+          const errHeading = document.createElement('strong');
+          errHeading.textContent = 'Errors (' + errors.length + '):';
+          errSummary.appendChild(errHeading);
+
+          const errList = document.createElement('ul');
+          errList.className = 'error-list';
+          errors.forEach(msg => {
+            const li = document.createElement('li');
+            li.textContent = String(msg);
+            errList.appendChild(li);
+          });
+          errSummary.appendChild(errList);
+          resBox.appendChild(errSummary);
+        }
+
+        const quotaNote = document.createElement('small');
+        quotaNote.style.display = 'block';
+        quotaNote.style.marginTop = '8px';
+        quotaNote.textContent = 'Estimated quota units used: ~' + res.estimatedQuotaUsed;
+        resBox.appendChild(quotaNote);
+
+        appendCloseButton(resBox);
       }
 
       function onMoveError(err) {
+        isMoving = false;
+        const errMsg = (err && err.message) ? err.message : String(err);
         const resBox = document.getElementById('resultContainer');
         resBox.className = 'result-box result-error';
-        resBox.textContent = 'Failed to move videos: ' + err.message;
-        document.getElementById('moveBtn').disabled = false;
-        document.getElementById('destPlaylistSelect').disabled = false;
-        document.getElementById('batchCapInput').disabled = false;
+        resBox.textContent = 'Failed to move videos: ' + errMsg;
+        setStep1Disabled(false);
+        setStep2And3Disabled(false);
+        updateQuotaEstimate();
       }
     </script>
   </body>
