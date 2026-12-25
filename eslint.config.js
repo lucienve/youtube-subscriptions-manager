@@ -37,6 +37,13 @@ module.exports = [
         moveVideosByChannel: "readonly",
         formatMaintenanceWindow: "readonly",
         formatFetchErrorAlert: "readonly",
+        DEDUPLICATE_DEFAULT_BATCH_CAP: "readonly",
+        DEDUPLICATE_MAX_BATCH_CAP: "readonly",
+        DEDUPLICATE_MAX_EXECUTION_MS: "readonly",
+        DEDUPLICATE_QUOTA_COST_PER_REMOVAL: "readonly",
+        normalizeDeduplicateBatchCap: "readonly",
+        scanPlaylistForDuplicates: "readonly",
+        previewPlaylistDuplicates: "readonly",
         module: "readonly"
       }
     },
@@ -51,7 +58,7 @@ module.exports = [
         {
           "vars": "local",
           "args": "after-used",
-          "varsIgnorePattern": "^(_|onOpen|checkNewVideos|processSelectedVideos|showDeduplicateDialog|getPlaylistNames|deduplicatePlaylist|getSettingsData|refreshPlaylistConfig|addToPlaylist|getAllSubscriptions|parseDuration|escapeFormula|getSettingValue|setSettingValues|setSettingValue|buildPredictionModel|predictPlaylist|getDurationBucket|getKeywords|SHEET_VIDEOS|SHEET_SETTINGS|SHEET_HISTORY|isQuotaExceededError|getDeleteRanges|DESTINATION_TRASH|showMoveByChannelDialog|getUserPlaylists|aggregateChannelsFromPlaylistItems|filterPlaylistItemsToMove|getSourcePlaylistChannels|moveVideosByChannel|formatMaintenanceWindow|formatFetchErrorAlert)$",
+          "varsIgnorePattern": "^(_|onOpen|checkNewVideos|processSelectedVideos|showDeduplicateDialog|getPlaylistNames|deduplicatePlaylist|DEDUPLICATE_DEFAULT_BATCH_CAP|DEDUPLICATE_MAX_BATCH_CAP|DEDUPLICATE_MAX_EXECUTION_MS|DEDUPLICATE_QUOTA_COST_PER_REMOVAL|normalizeDeduplicateBatchCap|scanPlaylistForDuplicates|previewPlaylistDuplicates|getSettingsData|refreshPlaylistConfig|addToPlaylist|getAllSubscriptions|parseDuration|escapeFormula|getSettingValue|setSettingValues|setSettingValue|buildPredictionModel|predictPlaylist|getDurationBucket|getKeywords|SHEET_VIDEOS|SHEET_SETTINGS|SHEET_HISTORY|isQuotaExceededError|getDeleteRanges|DESTINATION_TRASH|showMoveByChannelDialog|getUserPlaylists|aggregateChannelsFromPlaylistItems|filterPlaylistItemsToMove|getSourcePlaylistChannels|moveVideosByChannel|formatMaintenanceWindow|formatFetchErrorAlert)$",
           "argsIgnorePattern": "^_"
         }
       ],

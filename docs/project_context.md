@@ -17,9 +17,11 @@ bucketing, and allows the user to process them into playlists.
 - UI for users to select videos in Google Sheets and push them to YouTube
   Playlists.
 - **Deduplicating Playlists:** Menu item to deduplicate YouTube playlists
-  configured in the Settings tab. It uses an HTML dropdown dialog to let the
-  user select a configured playlist, then uses the YouTube Data API to fetch
-  items, preserving the first occurrence of each video and removing duplicates.
+  configured in the Settings tab. Uses a two-step HTML dialog
+  (`Dialog_Deduplicate.html`) to preview duplicate counts and estimated quota
+  cost before deleting, enforce a configurable batch cap (default `100`, max
+  `190`), stop safely before Apps Script's timeout, preserve the first
+  occurrence of each video, and report removed and remaining counts.
 - **Subscription Count Guardrail:** Pre-check to catch subscription size drops
   (e.g., YouTube API failing to list all subscriptions or paging limits).
   Alerts the user with a confirmation dialog if the subscription count differs
@@ -103,8 +105,16 @@ bucketing, and allows the user to process them into playlists.
   enforcing ESLint and Jest for testing pure functions. CI is configured on
   Node 24 LTS with serialized `clasp push` runs via GitHub Actions concurrency
   groups.
-- **Deduplication Dialog:** Uses `HtmlService` (`Dialog_Deduplicate.html`)
-  strictly scoped to playlists configured in the `Settings` sheet.
+- **Deduplication Dialog & Safeguards:** Uses `HtmlService`
+  (`Dialog_Deduplicate.html`) strictly scoped to playlists configured in the
+  `Settings` sheet. Scans use a partial-response `fields` mask
+  (`nextPageToken,items(id,snippet/resourceId/videoId)`) shared between
+  `previewPlaylistDuplicates` and `deduplicatePlaylist` (which re-scans under
+  `LockService`). Enforces `DEDUPLICATE_DEFAULT_BATCH_CAP` (`100`),
+  `DEDUPLICATE_MAX_BATCH_CAP` (`190` quota brake), and
+  `DEDUPLICATE_MAX_EXECUTION_MS` (4.5-minute cutoff), reports removed and
+  remaining counts on partial stops, and resets status text color via a
+  centralized status helper on retry.
 - **Subscription Guardrail Pre-check:** Evaluated immediately after fetching
   the subscription list. `getAllSubscriptions` returns `null` on pagination
   failure to avoid proceeding with partial lists or corrupting baseline counts.

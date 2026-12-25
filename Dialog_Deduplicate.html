@@ -7,70 +7,152 @@
     <style>
       body {
         font-family: Arial, sans-serif;
-        padding: 20px;
+        padding: 18px;
         background-color: #f8f9fa;
         color: #333;
+        margin: 0;
       }
       .form-group {
-        margin-bottom: 15px;
+        margin-bottom: 12px;
       }
       label {
         display: block;
         margin-bottom: 5px;
+        font-size: 13px;
         font-weight: bold;
       }
-      select {
+      select, input[type="number"] {
         width: 100%;
         padding: 8px;
         border: 1px solid #ccc;
         border-radius: 4px;
         box-sizing: border-box;
+        font-size: 13px;
       }
       button {
         background-color: #1a73e8;
         color: white;
-        padding: 10px 15px;
+        padding: 9px 14px;
         border: none;
         border-radius: 4px;
         cursor: pointer;
-        font-size: 14px;
+        font-size: 13px;
       }
-      button:hover {
+      button:hover:not(:disabled) {
         background-color: #1557b0;
       }
       button:disabled {
         background-color: #a0c1f0;
         cursor: not-allowed;
       }
+      .btn-secondary {
+        background-color: #f1f3f4;
+        color: #3c4043;
+        border: 1px solid #dadce0;
+      }
+      .btn-secondary:hover:not(:disabled) {
+        background-color: #e8eaed;
+      }
+      .preview-box {
+        background-color: #ffffff;
+        border: 1px solid #dadce0;
+        border-radius: 6px;
+        padding: 12px;
+        margin-top: 14px;
+      }
+      #previewSummary {
+        font-size: 13px;
+        font-weight: bold;
+        margin-bottom: 10px;
+        color: #202124;
+      }
+      .quota-box {
+        background-color: #fef7e0;
+        border: 1px solid #f9ab00;
+        border-radius: 4px;
+        padding: 8px 10px;
+        font-size: 12px;
+        color: #8a4b00;
+        margin-bottom: 12px;
+        line-height: 1.4;
+      }
+      .quota-warning {
+        background-color: #fce8e6;
+        border-color: #d93025;
+        color: #c5221f;
+      }
       #status {
-        margin-top: 15px;
-        font-size: 14px;
+        margin-top: 14px;
+        font-size: 13px;
         color: #555;
+        line-height: 1.4;
+      }
+      .actions {
+        margin-top: 12px;
+      }
+      .hidden {
+        display: none;
       }
     </style>
   </head>
   <body>
     <div class="form-group">
       <label for="playlistSelect">Select Playlist:</label>
-      <select id="playlistSelect">
+      <select id="playlistSelect" onchange="onPlaylistChange()">
         <option value="">Loading playlists...</option>
       </select>
     </div>
-    <button id="submitBtn" onclick="submitDeduplicate()" disabled>Remove Duplicates</button>
+    <button id="scanBtn" type="button" onclick="scanDuplicates()" disabled>Scan for Duplicates</button>
+
+    <div id="previewSection" class="preview-box hidden">
+      <div id="previewSummary"></div>
+      <div class="form-group">
+        <label for="batchCapInput">Batch Size Cap (duplicates to remove in this run):</label>
+        <input id="batchCapInput" type="number" min="1" max="190" value="100" oninput="updateQuotaPreview()">
+      </div>
+      <div id="quotaBox" class="quota-box">
+        <div id="quotaText"></div>
+      </div>
+      <button id="submitBtn" type="button" onclick="submitDeduplicate()" disabled>Remove Duplicates</button>
+    </div>
+
     <div id="status" role="status" aria-live="polite"></div>
+    <div id="actionsRow" class="actions hidden">
+      <button id="closeBtn" type="button" class="btn-secondary" onclick="google.script.host.close()">Close</button>
+    </div>
 
     <script>
+      let currentPreview = null;
+
+      function formatErrorMessage(error) {
+        return (error && error.message) ? error.message : String(error);
+      }
+
+      function setStatus(message, tone) {
+        const status = document.getElementById('status');
+        status.textContent = message;
+        if (tone === 'error') {
+          status.style.color = '#c5221f';
+        } else if (tone === 'warning') {
+          status.style.color = '#8a4b00';
+        } else if (tone === 'success') {
+          status.style.color = '#137333';
+        } else {
+          status.style.color = '#555';
+        }
+      }
+
       function populateDropdown(playlistNames) {
         const select = document.getElementById('playlistSelect');
-        const btn = document.getElementById('submitBtn');
-        select.innerHTML = ''; // Clear loading option
-        
+        const scanBtn = document.getElementById('scanBtn');
+        select.textContent = '';
+
         if (!playlistNames || playlistNames.length === 0) {
-           const option = document.createElement('option');
-           option.text = 'No playlists found in Settings tab';
-           option.value = '';
-           select.add(option);
-           return;
+          const option = document.createElement('option');
+          option.text = 'No playlists found in Settings tab';
+          option.value = '';
+          select.add(option);
+          return;
         }
 
         playlistNames.forEach(name => {
@@ -79,40 +161,182 @@
           option.value = name;
           select.add(option);
         });
-        
-        btn.disabled = false;
+
+        scanBtn.disabled = false;
+      }
+
+      function onPlaylistChange() {
+        currentPreview = null;
+        document.getElementById('previewSection').classList.add('hidden');
+        document.getElementById('submitBtn').disabled = true;
+        document.getElementById('actionsRow').classList.add('hidden');
+        setStatus('', 'info');
+      }
+
+      function getNormalizedBatchCap() {
+        const fallback = currentPreview ? currentPreview.defaultBatchCap : 100;
+        const maxCap = currentPreview ? currentPreview.maxBatchCap : 190;
+        const raw = document.getElementById('batchCapInput').value;
+        const parsed = parseFloat(raw);
+        if (!Number.isFinite(parsed)) {
+          return fallback;
+        }
+        const floored = Math.floor(parsed);
+        if (floored < 1) {
+          return fallback;
+        }
+        return Math.min(floored, maxCap);
+      }
+
+      function updateQuotaPreview() {
+        if (!currentPreview) return;
+
+        const batchCap = getNormalizedBatchCap();
+        const plannedRemovals = Math.min(currentPreview.duplicateCount, batchCap);
+        const scanCost = (typeof currentPreview.scanPages === 'number') ? currentPreview.scanPages : 0;
+        const quotaCost = (plannedRemovals * currentPreview.quotaCostPerRemoval) + scanCost;
+        const quotaBox = document.getElementById('quotaBox');
+        const quotaText = document.getElementById('quotaText');
+
+        const removalWord = plannedRemovals === 1 ? 'duplicate' : 'duplicates';
+        let msg = 'This run will remove up to ' + plannedRemovals + ' ' + removalWord;
+        if (currentPreview.duplicateCount > batchCap) {
+          const remaining = currentPreview.duplicateCount - plannedRemovals;
+          msg += ' (' + remaining + ' will remain for a later run)';
+        }
+        msg += '. Estimated quota cost: ~' + quotaCost + ' units (' +
+          currentPreview.quotaCostPerRemoval + ' units/removal + ' + scanCost + ' scan).';
+
+        quotaText.textContent = msg;
+        if (quotaCost >= 5000) {
+          quotaBox.className = 'quota-box quota-warning';
+        } else {
+          quotaBox.className = 'quota-box';
+        }
+      }
+
+      function scanDuplicates() {
+        const select = document.getElementById('playlistSelect');
+        const selectedName = select.value;
+        if (!selectedName) return;
+
+        currentPreview = null;
+        document.getElementById('previewSection').classList.add('hidden');
+        document.getElementById('actionsRow').classList.add('hidden');
+        select.disabled = true;
+        document.getElementById('scanBtn').disabled = true;
+        document.getElementById('batchCapInput').disabled = true;
+        document.getElementById('submitBtn').disabled = true;
+        setStatus('Scanning playlist for duplicates...', 'info');
+
+        google.script.run
+          .withSuccessHandler(onPreviewLoaded)
+          .withFailureHandler(onPreviewError)
+          .previewPlaylistDuplicates(selectedName);
+      }
+
+      function onPreviewLoaded(preview) {
+        const select = document.getElementById('playlistSelect');
+        select.disabled = false;
+        document.getElementById('scanBtn').disabled = false;
+
+        if (!preview || preview.playlistName !== select.value) {
+          return;
+        }
+
+        if (preview.duplicateCount === 0) {
+          currentPreview = null;
+          document.getElementById('previewSection').classList.add('hidden');
+          const itemWord = preview.totalItems === 1 ? 'item' : 'items';
+          setStatus(
+            'No duplicates found in "' + preview.playlistName + '" (' +
+              preview.totalItems + ' ' + itemWord + ' scanned).',
+            'success'
+          );
+          return;
+        }
+
+        currentPreview = preview;
+        const dupWord = preview.duplicateCount === 1 ? 'duplicate' : 'duplicates';
+        const itemWord = preview.totalItems === 1 ? 'item' : 'items';
+        document.getElementById('previewSummary').textContent =
+          'Found ' + preview.duplicateCount + ' ' + dupWord + ' in ' +
+          preview.totalItems + ' ' + itemWord + '.';
+
+        const capInput = document.getElementById('batchCapInput');
+        capInput.max = String(preview.maxBatchCap);
+        capInput.value = String(preview.defaultBatchCap);
+        capInput.disabled = false;
+
+        document.getElementById('submitBtn').disabled = false;
+        document.getElementById('previewSection').classList.remove('hidden');
+        setStatus('', 'info');
+        updateQuotaPreview();
+      }
+
+      function onPreviewError(error) {
+        document.getElementById('playlistSelect').disabled = false;
+        document.getElementById('scanBtn').disabled = false;
+        setStatus('Error scanning playlist: ' + formatErrorMessage(error), 'error');
       }
 
       function submitDeduplicate() {
         const select = document.getElementById('playlistSelect');
-        const selectedName = select.options[select.selectedIndex].value;
-        
-        if (!selectedName) return;
-        
-        const btn = document.getElementById('submitBtn');
-        const status = document.getElementById('status');
-        
-        btn.disabled = true;
-        status.textContent = 'Processing... You can close this dialog, check the notification in the sheet for results.';
-        
+        const selectedName = select.value;
+        if (!selectedName || !currentPreview) return;
+
+        const batchCap = getNormalizedBatchCap();
+
+        select.disabled = true;
+        document.getElementById('scanBtn').disabled = true;
+        document.getElementById('batchCapInput').disabled = true;
+        document.getElementById('submitBtn').disabled = true;
+        document.getElementById('actionsRow').classList.add('hidden');
+        setStatus('Removing duplicates... Please wait for completion.', 'info');
+
         google.script.run
-          .withSuccessHandler(function() {
-            google.script.host.close();
-          })
-          .withFailureHandler(function(error) {
-            status.textContent = 'Error: ' + error.message;
-            status.style.color = 'red';
-            btn.disabled = false;
-          })
-          .deduplicatePlaylist(selectedName);
+          .withSuccessHandler(onDeduplicateSuccess)
+          .withFailureHandler(onDeduplicateFailure)
+          .deduplicatePlaylist(selectedName, batchCap);
+      }
+
+      function onDeduplicateSuccess(result) {
+        currentPreview = null;
+        document.getElementById('previewSection').classList.add('hidden');
+        document.getElementById('playlistSelect').disabled = false;
+        document.getElementById('scanBtn').disabled = false;
+        document.getElementById('actionsRow').classList.remove('hidden');
+
+        if (result && result.incomplete) {
+          let message = result.message ? result.message : 'Deduplication stopped early.';
+          if (typeof result.estimatedQuotaUsed === 'number') {
+            message += ' Estimated quota used: ~' + result.estimatedQuotaUsed + ' units.';
+          }
+          setStatus(message, 'warning');
+        } else {
+          let message = (result && result.message) ? result.message : 'Deduplication complete.';
+          if (result && typeof result.estimatedQuotaUsed === 'number') {
+            message += ' Estimated quota used: ~' + result.estimatedQuotaUsed + ' units.';
+          }
+          setStatus(message, 'success');
+        }
+      }
+
+      function onDeduplicateFailure(error) {
+        currentPreview = null;
+        document.getElementById('previewSection').classList.add('hidden');
+        document.getElementById('playlistSelect').disabled = false;
+        document.getElementById('scanBtn').disabled = false;
+        document.getElementById('batchCapInput').disabled = true;
+        document.getElementById('submitBtn').disabled = true;
+        setStatus('Error: ' + formatErrorMessage(error), 'error');
       }
 
       // Automatically load playlists when dialog opens
       google.script.run
         .withSuccessHandler(populateDropdown)
         .withFailureHandler(function(error) {
-          document.getElementById('status').textContent = 'Error loading playlists: ' + error.message;
-          document.getElementById('status').style.color = 'red';
+          setStatus('Error loading playlists: ' + formatErrorMessage(error), 'error');
         })
         .getPlaylistNames();
     </script>
