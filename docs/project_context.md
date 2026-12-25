@@ -44,8 +44,11 @@ bucketing, and allows the user to process them into playlists.
 ## Architectural Decisions
 
 - **Quota Protection:** Heavy reliance on RSS for initial fetching to save
-  YouTube Data API units. Added `isQuotaExceededError` helper to halt batch
-  processing immediately if quota is exhausted, preventing 24-hour API bans.
+  YouTube Data API units. Added `isQuotaExceededError` helper (walking the
+  error `cause` chain for both YouTube HTML quota wording and structured
+  `details.errors`) to halt batch processing immediately if quota is exhausted,
+  preventing 24-hour API bans. `Playlists.list` and `Subscriptions.list` in
+  `Library.js` use partial-response `fields` masks to reduce payload size.
 - **Concurrency Protection (`LockService`):** All mutating workflows
   (`checkNewVideos`, `processSelectedVideos`, `deduplicatePlaylist`, and
   `moveVideosByChannel`) acquire `LockService.getDocumentLock()` to prevent
@@ -82,8 +85,10 @@ bucketing, and allows the user to process them into playlists.
   the subscription list. `getAllSubscriptions` returns `null` on pagination
   failure to avoid proceeding with partial lists or corrupting baseline counts.
 - **Subscription Settings & Layout:** Settings sheet parsing is dynamic and
-  label-driven. Lookups scan Column A and B in a single RPC. New settings are
-  inserted directly above the `"Playlist Name"` / `"Playlist ID"` headers.
+  label-driven. `getSettingsData` reads Columns A and B in a single RPC and is
+  reused across `checkNewVideos` and `buildPredictionModel`; `setSettingValues`
+  batches updates and inserts directly above the `"Playlist Name"` /
+  `"Playlist ID"` headers in minimal `setValues` calls.
 - **Move Videos by Channel Guardrails & Reliability:**
   - **Ownership Scope:** Queries
     `YouTube.Playlists.list('snippet', { mine: true })` to dynamically list

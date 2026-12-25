@@ -120,7 +120,13 @@ describe('Workflow_Fetch - checkNewVideos error handling', () => {
       if (label === 'Last Subscription Count') return 1;
       return '';
     });
-    global.setSettingValue = jest.fn();
+    global.getSettingsData = jest.fn(() => [
+      ['Last Run Time', '2026-11-01T12:00:00-05:00'],
+      ['Last Subscription Count', 1],
+      ['Playlist Name', 'Playlist ID'],
+      ['Favorites', 'PL_123']
+    ]);
+    global.setSettingValues = jest.fn();
     global.getAllSubscriptions = jest.fn(() => ['UC_CHAN_1']);
     global.XmlService = {
       getNamespace: jest.fn(() => ({})),
@@ -151,7 +157,7 @@ describe('Workflow_Fetch - checkNewVideos error handling', () => {
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining('HTTP Error 404 fetching feed for channel UC_CHAN_1. Scan aborted.')
     );
-    expect(global.setSettingValue).not.toHaveBeenCalled();
+    expect(global.setSettingValues).not.toHaveBeenCalled();
     expect(mockLock.releaseLock).toHaveBeenCalled();
   });
 
@@ -171,7 +177,7 @@ describe('Workflow_Fetch - checkNewVideos error handling', () => {
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining('HTTP Error 500 fetching feed for channel UC_CHAN_1. Scan aborted.')
     );
-    expect(global.setSettingValue).not.toHaveBeenCalled();
+    expect(global.setSettingValues).not.toHaveBeenCalled();
     expect(mockLock.releaseLock).toHaveBeenCalled();
   });
 
@@ -191,7 +197,7 @@ describe('Workflow_Fetch - checkNewVideos error handling', () => {
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining('HTTP Error 403 fetching feed for channel UC_CHAN_1. Scan aborted.')
     );
-    expect(global.setSettingValue).not.toHaveBeenCalled();
+    expect(global.setSettingValues).not.toHaveBeenCalled();
     expect(mockLock.releaseLock).toHaveBeenCalled();
   });
 });

@@ -16,6 +16,7 @@ module.exports = [
         SHEET_VIDEOS: "readonly",
         SHEET_HISTORY: "readonly",
         isQuotaExceededError: "readonly",
+        getSettingsData: "readonly",
         refreshPlaylistConfig: "readonly",
         buildPredictionModel: "readonly",
         getAllSubscriptions: "readonly",
@@ -24,6 +25,7 @@ module.exports = [
         escapeFormula: "readonly",
         addToPlaylist: "readonly",
         getSettingValue: "readonly",
+        setSettingValues: "readonly",
         setSettingValue: "readonly",
         getDeleteRanges: "readonly",
         DESTINATION_TRASH: "readonly",
@@ -49,7 +51,7 @@ module.exports = [
         {
           "vars": "local",
           "args": "after-used",
-          "varsIgnorePattern": "^(_|onOpen|checkNewVideos|processSelectedVideos|showDeduplicateDialog|getPlaylistNames|deduplicatePlaylist|refreshPlaylistConfig|addToPlaylist|getAllSubscriptions|parseDuration|escapeFormula|getSettingValue|setSettingValue|buildPredictionModel|predictPlaylist|getDurationBucket|getKeywords|SHEET_VIDEOS|SHEET_SETTINGS|SHEET_HISTORY|isQuotaExceededError|getDeleteRanges|DESTINATION_TRASH|showMoveByChannelDialog|getUserPlaylists|aggregateChannelsFromPlaylistItems|filterPlaylistItemsToMove|getSourcePlaylistChannels|moveVideosByChannel|formatMaintenanceWindow|formatFetchErrorAlert)$",
+          "varsIgnorePattern": "^(_|onOpen|checkNewVideos|processSelectedVideos|showDeduplicateDialog|getPlaylistNames|deduplicatePlaylist|getSettingsData|refreshPlaylistConfig|addToPlaylist|getAllSubscriptions|parseDuration|escapeFormula|getSettingValue|setSettingValues|setSettingValue|buildPredictionModel|predictPlaylist|getDurationBucket|getKeywords|SHEET_VIDEOS|SHEET_SETTINGS|SHEET_HISTORY|isQuotaExceededError|getDeleteRanges|DESTINATION_TRASH|showMoveByChannelDialog|getUserPlaylists|aggregateChannelsFromPlaylistItems|filterPlaylistItemsToMove|getSourcePlaylistChannels|moveVideosByChannel|formatMaintenanceWindow|formatFetchErrorAlert)$",
           "argsIgnorePattern": "^_"
         }
       ],

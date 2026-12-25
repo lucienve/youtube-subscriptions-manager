@@ -29,8 +29,10 @@ function checkNewVideos() {
   }
 
   try {
+    const settingsData = getSettingsData(settingsSheet);
+
     // 1. Refresh Playlist Config
-    const playlistMap = refreshPlaylistConfig(settingsSheet);
+    const playlistMap = refreshPlaylistConfig(settingsSheet, { settingsData: settingsData });
     const playlistNames = Object.keys(playlistMap);
 
     if (playlistNames.length === 0) {
@@ -40,10 +42,10 @@ function checkNewVideos() {
 
     // --- BUILD PREDICTION MODEL ---
     ss.toast('Analyzing history...', 'Step 0/4');
-    const model = buildPredictionModel(ss);
+    const model = buildPredictionModel(ss, settingsData);
 
     // 2. Get Last Run Time
-    const lastRunVal = getSettingValue(settingsSheet, 'Last Run Time');
+    const lastRunVal = getSettingValue(settingsSheet, 'Last Run Time', settingsData);
     let lastRunDate;
 
     if (lastRunVal === null || lastRunVal === undefined || String(lastRunVal).trim() === '') {
@@ -73,7 +75,7 @@ function checkNewVideos() {
     }
 
     // --- SUBSCRIPTION GUARDRAIL ---
-    const lastSubCountVal = getSettingValue(settingsSheet, 'Last Subscription Count');
+    const lastSubCountVal = getSettingValue(settingsSheet, 'Last Subscription Count', settingsData);
     const lastSubCount = parseInt(lastSubCountVal, 10);
     if (!isNaN(lastSubCount) && lastSubCountVal !== '') {
       const subDiff = Math.abs(channels.length - lastSubCount);
@@ -213,11 +215,13 @@ function checkNewVideos() {
     }
 
     if (potentialVideos.length === 0) {
+      const settingUpdates = [];
       if (newestSeenDate) {
         const formattedNewest = Utilities.formatDate(newestSeenDate, ss.getSpreadsheetTimeZone(), "yyyy-MM-dd'T'HH:mm:ssXXX");
-        setSettingValue(settingsSheet, 'Last Run Time', formattedNewest);
+        settingUpdates.push(['Last Run Time', formattedNewest]);
       }
-      setSettingValue(settingsSheet, 'Last Subscription Count', channels.length);
+      settingUpdates.push(['Last Subscription Count', channels.length]);
+      setSettingValues(settingsSheet, settingUpdates, settingsData);
       ss.toast('No new videos found.', 'Complete', 5);
       return;
     }
@@ -294,8 +298,10 @@ function checkNewVideos() {
 
     const latestDateToRecord = newestSeenDate || potentialVideos[potentialVideos.length - 1].date;
     const formattedDate = Utilities.formatDate(latestDateToRecord, ss.getSpreadsheetTimeZone(), "yyyy-MM-dd'T'HH:mm:ssXXX");
-    setSettingValue(settingsSheet, 'Last Run Time', formattedDate);
-    setSettingValue(settingsSheet, 'Last Subscription Count', channels.length);
+    setSettingValues(settingsSheet, [
+      ['Last Run Time', formattedDate],
+      ['Last Subscription Count', channels.length]
+    ], settingsData);
     
     ss.toast(`Done! Found ${potentialVideos.length} new videos.`, 'Complete', 5);
 

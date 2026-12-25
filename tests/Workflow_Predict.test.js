@@ -2,9 +2,10 @@ const { SHEET_SETTINGS, SHEET_HISTORY } = require('../Main');
 global.SHEET_SETTINGS = SHEET_SETTINGS;
 global.SHEET_HISTORY = SHEET_HISTORY;
 
-const { getSettingValue, setSettingValue } = require('../Library');
+const { getSettingsData, getSettingValue, setSettingValues } = require('../Library');
+global.getSettingsData = getSettingsData;
 global.getSettingValue = getSettingValue;
-global.setSettingValue = setSettingValue;
+global.setSettingValues = setSettingValues;
 
 const { getKeywords, getDurationBucket, predictPlaylist, buildPredictionModel } = require('../Workflow_Predict');
 
@@ -153,6 +154,17 @@ describe('buildPredictionModel', () => {
               sheet.values[row - 1][col - 1] = val;
             }
           }),
+          setValues: jest.fn((rows) => {
+            for (let r = 0; r < rows.length; r++) {
+              const targetRowIdx = row - 1 + r;
+              while (sheet.values.length <= targetRowIdx) {
+                sheet.values.push(['', '']);
+              }
+              for (let c = 0; c < rows[r].length; c++) {
+                sheet.values[targetRowIdx][col - 1 + c] = rows[r][c];
+              }
+            }
+          }),
           getValues: jest.fn(() => {
             return sheet.values.slice(row - 1, row - 1 + numRows).map(r => r.slice(col - 1, col - 1 + numCols));
           })
@@ -160,6 +172,10 @@ describe('buildPredictionModel', () => {
       }),
       insertRowBefore: jest.fn(function (rowIdx) {
         this.values.splice(rowIdx - 1, 0, ['', '']);
+      }),
+      insertRowsBefore: jest.fn(function (rowIdx, howMany) {
+        const blanks = Array.from({ length: howMany }, () => ['', '']);
+        this.values.splice(rowIdx - 1, 0, ...blanks);
       })
     };
 
@@ -172,13 +188,16 @@ describe('buildPredictionModel', () => {
     };
   });
 
-  it('populates default weights and writes them back if missing', () => {
+  it('populates default weights and writes them back in one batch if missing', () => {
     const model = buildPredictionModel(mockSs);
     expect(model.weights).toEqual({
       channel: 1.5,
       keyword: 2.0,
       duration: 0.5
     });
+    expect(mockSettingsSheet.getLastRow).toHaveBeenCalledTimes(1);
+    expect(mockSettingsSheet.insertRowsBefore).toHaveBeenCalledTimes(1);
+    expect(mockSettingsSheet.insertRowsBefore).toHaveBeenCalledWith(2, 3);
 
     // Check if missing settings were written back
     const channelWeightVal = getSettingValue(mockSettingsSheet, 'Weight: Channel');

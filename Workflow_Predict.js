@@ -6,9 +6,10 @@
  * Calculates frequency of playlist choices based on Channel, Duration, and Title keywords.
  *
  * @param {Spreadsheet} ss - The active Google Spreadsheet object.
+ * @param {Array<Array<any>>} [settingsData] - Optional pre-fetched Columns A & B data from 'Settings'.
  * @return {Object} model - A complex object containing frequency maps for channels, words, and durations.
  */
-function buildPredictionModel(ss) {
+function buildPredictionModel(ss, settingsData) {
   const historySheetName = (typeof SHEET_HISTORY !== 'undefined') ? SHEET_HISTORY : 'History';
   const settingsSheetName = (typeof SHEET_SETTINGS !== 'undefined') ? SHEET_SETTINGS : 'Settings';
 
@@ -25,29 +26,37 @@ function buildPredictionModel(ss) {
   let durationWeight = 0.5;
 
   if (settingsSheet) {
-    const cWeightStr = getSettingValue(settingsSheet, 'Weight: Channel');
-    const kWeightStr = getSettingValue(settingsSheet, 'Weight: Keyword');
-    const dWeightStr = getSettingValue(settingsSheet, 'Weight: Duration');
+    const resolvedSettingsData = Array.isArray(settingsData)
+      ? settingsData
+      : getSettingsData(settingsSheet);
+    const cWeightStr = getSettingValue(settingsSheet, 'Weight: Channel', resolvedSettingsData);
+    const kWeightStr = getSettingValue(settingsSheet, 'Weight: Keyword', resolvedSettingsData);
+    const dWeightStr = getSettingValue(settingsSheet, 'Weight: Duration', resolvedSettingsData);
+    const missingWeights = [];
 
     if (cWeightStr === '') {
-      setSettingValue(settingsSheet, 'Weight: Channel', channelWeight);
+      missingWeights.push(['Weight: Channel', channelWeight]);
     } else {
       const parsed = parseFloat(cWeightStr);
       if (!isNaN(parsed)) channelWeight = parsed;
     }
 
     if (kWeightStr === '') {
-      setSettingValue(settingsSheet, 'Weight: Keyword', keywordWeight);
+      missingWeights.push(['Weight: Keyword', keywordWeight]);
     } else {
       const parsed = parseFloat(kWeightStr);
       if (!isNaN(parsed)) keywordWeight = parsed;
     }
 
     if (dWeightStr === '') {
-      setSettingValue(settingsSheet, 'Weight: Duration', durationWeight);
+      missingWeights.push(['Weight: Duration', durationWeight]);
     } else {
       const parsed = parseFloat(dWeightStr);
       if (!isNaN(parsed)) durationWeight = parsed;
+    }
+
+    if (missingWeights.length > 0) {
+      setSettingValues(settingsSheet, missingWeights, resolvedSettingsData);
     }
   }
 
