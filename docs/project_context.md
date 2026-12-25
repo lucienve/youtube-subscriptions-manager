@@ -75,6 +75,12 @@ bucketing, and allows the user to process them into playlists.
   deduplicated against existing IDs in Column F of `Videos`. Column F is
   explicitly formatted as Plain Text (`'@'`) before setting values so leading
   zeros or symbols in base64url IDs are never coerced into numeric values.
+- **Resilient Video Processing:** `processSelectedVideos` stops cleanly at a
+  4.5-minute elapsed-time cutoff (`MAX_EXECUTION_MS`), flushes batched error
+  notes (`getNotes`/`setNotes`), processed row deletions, `History` entries, and
+  `SpreadsheetApp.flush()` inside a `finally` block so partial progress is saved
+  on early exit or mid-loop errors, and normalizes/validates `videoId` to avoid
+  calling the YouTube API or logging blank entries to `History`.
 - **Local Development & CI/CD:** Project is managed locally using clasp,
   enforcing ESLint and Jest for testing pure functions. CI is configured on
   Node 24 LTS with serialized `clasp push` runs via GitHub Actions concurrency
